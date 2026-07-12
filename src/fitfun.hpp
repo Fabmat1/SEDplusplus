@@ -146,7 +146,7 @@ class FitFunction {
     bool hbeta;  // skip the AB reference constant
   };
   std::vector<MagRow> mag_rows_;
-  mutable std::vector<ModelGrid::MagCorner> mag_corners_;
+  mutable ModelGrid::MagStencil mag_stencil_;
   // per-component interpolation of grid lambda -> l_uni (for multi-grid)
   struct Resample {
     std::vector<int> j0, j1;

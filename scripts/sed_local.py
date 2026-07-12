@@ -418,6 +418,7 @@ def prepare_star(row, workdir, distance="parallax", reddening="sfd",
         "logg_gspphot": _f(row, "logg_gspphot"),
         "mh_gspphot": _f(row, "mh_gspphot"),
         "E4455_3d": _f(row, "E4455_3d"),
+        "E4455_los_3d": _f(row, "E4455_los_3d"),
     }
     if distance == "parallax":
         (workdir / "photometry_results.txt").write_text(

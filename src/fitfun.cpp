@@ -363,27 +363,39 @@ void FitFunction::evaluate(const std::vector<double>& par, dvec& mags) const {
   const double logtheta = par[0], E = par[1], R = par[2];
   ++n_eval_;
   if (mag_active_) {
-    // mag-grid path: reconstruct each band integral from the corner nodes'
-    // precomputed I0 + extinction moments (see maggrid.hpp) and blend with
-    // the multilinear node weights -- no per-wavelength work at all.
+    // mag-grid path: reconstruct each band integral from the stencil nodes'
+    // precomputed I0 + extinction moments (see maggrid.hpp), blend the
+    // Z/HE/X/G columns with their multilinear weights per Teff level, then
+    // combine the levels along Teff (pchip4, matching the flux path) -- no
+    // per-wavelength work at all.
     const int base = 3;
-    grids_[0]->mag_corners(par[base + 3], par[base + 4], par[base + 5],
-                           par[base + 6], par[base + 7], mag_corners_);
+    grids_[0]->mag_stencil(par[base + 3], par[base + 4], par[base + 5],
+                           par[base + 6], par[base + 7], mag_stencil_);
     check_bb(par);
     mags.assign(db_.entries().size(),
                 std::numeric_limits<double>::quiet_NaN());
     const double r3 = R - 3.02;
     const double bE = 0.4 * M_LN10 * E;  // beta*E
     const double h2 = 0.5 * bE * bE;
+    const ModelGrid::MagStencil& st = mag_stencil_;
     for (const MagRow& mr : mag_rows_) {
       const int b = mr.band;
-      double I = 0.0;
-      for (const auto& c : mag_corners_) {
-        const MagNodeData& nd = *c.node;
-        const double x = nd.K[b] + nd.S[b] * r3 + R;
-        const double V = nd.V00[b] + (2.0 * nd.V01[b] + nd.V11[b] * r3) * r3;
-        I += c.w * nd.I0[b] * std::exp(-bE * x + h2 * V);
+      double lev[4];
+      for (int k = 0; k < st.nT; ++k) {
+        const ModelGrid::MagCorner* row = st.corners.data() + k * st.ncol;
+        double I = 0.0;
+        for (int c = 0; c < st.ncol; ++c) {
+          const MagNodeData& nd = *row[c].node;
+          const double x = nd.K[b] + nd.S[b] * r3 + R;
+          const double V = nd.V00[b] + (2.0 * nd.V01[b] + nd.V11[b] * r3) * r3;
+          I += row[c].w * nd.I0[b] * std::exp(-bE * x + h2 * V);
+        }
+        lev[k] = I;
       }
+      const double I = st.nT == 1 ? lev[0]
+                       : st.cubic
+                           ? pchip4(st.t, lev, st.nT, st.cell, st.T)
+                           : lev[0] * st.wl[0] + lev[1] * st.wl[1];
       double m = -2.5 * std::log10(I);
       if (!mr.hbeta) m += MAG_AB_REF;
       mags[mr.row] = m;

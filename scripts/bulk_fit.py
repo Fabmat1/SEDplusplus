@@ -58,13 +58,31 @@ Pipeline per HEALPix pixel file (fully offline):
      everything) is fitted with every candidate. Config lists are grouped by
      candidate so sedfit --multi reloads each model grid once per process,
      split over N parallel sedfit processes.
-  4. Results are collected into one parquet (or CSV) per pixel:
-     identity, per-candidate chi2 quality, ms_accepted, best candidate, its
-     fitted parameters (+ confidence bounds) and MC radius/mass/luminosity.
+  4. Refit stage (campaign section "refit"; --no-refit skips it): each
+     star's adopted result is checked against four triggers -- fitted
+     E(44-55) redder than the local reddening-survey value ('e4455'),
+     > outlier_frac of the photometry flagged as sed_outlier ('outliers'),
+     an HRD position between the main sequence and the WD cooling track
+     ('gap') or below the WD track ('sub_wd'). Flagged stars get targeted
+     extra candidates: rf_redder (winning candidate, cooler initial Teff),
+     rf_loose (winning candidate, looser outlier rejection) and rf_binary
+     (a two-component fit, grids from refit.binary_grids, components
+     initialised at split temperatures). The refit results compete with the
+     adopted result; the overall best is adopted per star.
+  5. Results are collected into one parquet (or CSV) per pixel:
+     identity, per-candidate chi2 quality, ms_accepted, refit_reasons, best
+     candidate, its fitted parameters (+ confidence bounds) and MC
+     radius/mass/luminosity (per component for two-component solutions).
+
+Tables written before the refit stage existed can be upgraded in place with
+--refit-existing: the triggers are evaluated on the stored rows (reddening
+rejoined from the survey tables), only flagged stars are refit, and each
+table is rewritten atomically with the best solution adopted.
 
 Usage:
   python scripts/bulk_fit.py configs/campaign_example.json
   python scripts/bulk_fit.py campaign.json --pixels 300 301 --max-stars 50
+  python scripts/bulk_fit.py campaign.json --refit-existing
 """
 import argparse
 import importlib.util
@@ -150,6 +168,42 @@ DEFAULT_FIT = {
     "max_conf_restarts": 10,
 }
 
+# targeted second-chance refits ("refit" campaign section; see refit_reasons)
+REFIT_DEFAULTS = {
+    "enable": True,
+    # trigger 'e4455': fitted E(44-55) redder than the reddening-survey value
+    # by more than e4455_nsig * sigma_fit OR by more than e4455_abs mag
+    # (one-sided: only an over-reddened fit indicates a wrongly-blue Teff).
+    # The sigma criterion additionally requires the difference to exceed
+    # e4455_floor mag: bulk sigmas are ~0.05 mag, so without the floor half
+    # the catalogue is "significantly" off by amounts a refit cannot improve
+    "e4455_nsig": 1.0,
+    "e4455_abs": 0.25,
+    "e4455_floor": 0.05,
+    # trigger 'outliers': fraction of prepared flag-0 points the fit flagged
+    # as sed_outlier
+    "outlier_frac": 0.25,
+    "loose_outliers": 10,     # remove_outliers for the rf_loose refit
+    # rf_redder initial Teff: min(teff_gspphot, redder_factor * fitted Teff)
+    "redder_factor": 0.7,
+    # rf_binary initial Teffs: teff_gspphot +- binary_dt (K); HRD-gap stars
+    # use 1.4 / 0.7 * the fitted Teff instead (hot + cool component)
+    "binary_dt": 1000.0,
+    # the two candidates whose (first) grids form the two-component model;
+    # default: the ms_first candidate (or the first candidate) twice
+    "binary_grids": None,
+    # HRD region boundaries: the WD cooling track is the constant-radius
+    # line L(R=wd_radius, Teff); 'sub_wd' = more than wd_margin_dex below
+    # it, 'gap' = between wd_margin_dex above it and ms_margin_dex below
+    # the ZAMS luminosity
+    "wd_radius": 0.013,
+    "wd_margin_dex": 0.4,
+    "ms_margin_dex": 0.5,
+}
+
+# fixed refit candidate names (stable output columns)
+RF_REDDER, RF_LOOSE, RF_BINARY = "rf_redder", "rf_loose", "rf_binary"
+
 
 def load_campaign(path):
     c = json.loads(Path(path).read_text())
@@ -202,6 +256,22 @@ def load_campaign(path):
         ms.setdefault("mr_max_rel_err", 1.0)
         ms.setdefault("logg_range", [3.4, 5.6])  # fallback when R/M are NaN
     c["fit"] = {**DEFAULT_FIT, **c.get("fit", {})}
+    # targeted refit stage ("refit": false disables it entirely)
+    if any(n.startswith("rf_") for n in names):
+        sys.exit("campaign config: candidate names must not start with "
+                 "'rf_' (reserved for the refit stage)")
+    rf_cfg = c.get("refit")
+    rf = {**REFIT_DEFAULTS, **(rf_cfg if isinstance(rf_cfg, dict) else {})}
+    if rf_cfg is False:
+        rf["enable"] = False
+    if rf["binary_grids"] is None:
+        base = (c.get("ms_first") or {}).get("candidate") or names[0]
+        rf["binary_grids"] = [base, base]
+    if (len(rf["binary_grids"]) != 2
+            or any(n not in names for n in rf["binary_grids"])):
+        sys.exit("campaign config: refit.binary_grids must name two "
+                 "candidates (their first grids become the two components)")
+    c["refit"] = rf
     return c
 
 
@@ -694,6 +764,214 @@ def quality_key(res):
 
 
 # ---------------------------------------------------------------------------
+# targeted refit stage: trigger evaluation + refit candidates
+# ---------------------------------------------------------------------------
+
+# crude ZAMS log10 L(Teff) (piecewise-linear in log10 Teff) -- only an HRD
+# region boundary for the refit triggers, ~0.2 dex accuracy suffices
+_ZAMS_LOGL = [(3000.0, -1.9), (4000.0, -1.1), (5000.0, -0.55),
+              (5772.0, -0.05), (7000.0, 0.55), (10000.0, 1.5),
+              (15000.0, 2.5), (20000.0, 3.2), (30000.0, 4.2),
+              (40000.0, 4.9)]
+
+
+def zams_logl(teff):
+    pts = _ZAMS_LOGL
+    lt = math.log10(max(teff, 1.0))
+    if lt <= math.log10(pts[0][0]):
+        return pts[0][1]
+    for (t0, l0), (t1, l1) in zip(pts, pts[1:]):
+        if teff <= t1:
+            f = (lt - math.log10(t0)) / (math.log10(t1) - math.log10(t0))
+            return l0 + f * (l1 - l0)
+    return pts[-1][1]
+
+
+def wd_logl(teff, radius):
+    """log10 L/Lsun of the constant-radius line (the WD cooling track for
+    radius ~ 0.013 Rsun)."""
+    return 2.0 * math.log10(radius) + 4.0 * math.log10(teff / 5772.0)
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return NAN
+
+
+def refit_reasons(campaign, rec):
+    """Which refit triggers fire for one star. `rec` is a flat dict holding
+    the adopted single-component fit (p_c1_teff, p_c1_L, p_E_44m55[_lo/_hi],
+    nmag_good) plus the star fields (n_good_bands, E4455_3d/E4455_los_3d,
+    teff_gspphot) -- either {**meta, **result} in the pipeline or an output
+    row (+ rejoined reddening) in the --refit-existing post-pass.
+
+      e4455    fitted E(44-55) redder than the survey value (wrongly blue)
+      outliers > outlier_frac of the prepared points flagged as sed_outlier
+      gap      HRD position between the main sequence and the WD track
+      sub_wd   HRD position below the WD cooling track
+    """
+    rf = campaign["refit"]
+    reasons = []
+    e_fit, e_ref = _num(rec.get("p_E_44m55")), _num(rec.get("E4455_3d"))
+    if not math.isfinite(e_ref):
+        e_ref = _num(rec.get("E4455_los_3d"))
+    if math.isfinite(e_fit) and math.isfinite(e_ref):
+        lo, hi = _num(rec.get("p_E_44m55_lo")), _num(rec.get("p_E_44m55_hi"))
+        sig = ((hi - lo) / 2.0
+               if math.isfinite(lo) and math.isfinite(hi) and hi >= lo
+               else NAN)
+        diff = e_fit - e_ref     # one-sided: over-reddened = fit too blue
+        if diff > rf["e4455_abs"] or (sig > 0 and diff > rf["e4455_floor"]
+                                      and diff > rf["e4455_nsig"] * sig):
+            reasons.append("e4455")
+    n0, ng = _num(rec.get("n_good_bands")), _num(rec.get("nmag_good"))
+    if n0 > 0 and math.isfinite(ng) and (n0 - ng) / n0 > rf["outlier_frac"]:
+        reasons.append("outliers")
+    teff, lum = _num(rec.get("p_c1_teff")), _num(rec.get("p_c1_L"))
+    if teff > 0 and lum > 0:
+        logl = math.log10(lum)
+        wd = wd_logl(teff, rf["wd_radius"])
+        if logl < wd - rf["wd_margin_dex"]:
+            reasons.append("sub_wd")
+        elif (wd + rf["wd_margin_dex"] <= logl
+                <= zams_logl(teff) - rf["ms_margin_dex"]):
+            reasons.append("gap")
+    return reasons
+
+
+def _set_teff_init(par, teff):
+    """Copy of a candidate `par` block with the (c*_/c1_) Teff initial value
+    replaced; None when Teff is frozen (a redder init would be pointless)."""
+    par = {k: list(v) for k, v in par.items()}
+    for key in ("c*_teff", "c1_teff"):
+        if key in par["name"]:
+            i = par["name"].index(key)
+            if par["freeze"][i]:
+                return None
+            par["value"][i] = teff
+            return par
+    par["name"].append("c*_teff")
+    par["value"].append(teff)
+    par["freeze"].append(0)
+    return par
+
+
+def redder_candidate(campaign, base, rec):
+    """Copy of the star's winning candidate with a cooler (redder) initial
+    Teff: min(teff_gspphot, redder_factor * fitted Teff), clamped into the
+    grid. None when no usable Teff exists or Teff is frozen."""
+    rf = campaign["refit"]
+    tmin, tmax, _, _ = grid_ranges(campaign, base)
+    opts = [t for t in (_num(rec.get("teff_gspphot")),
+                        rf["redder_factor"] * _num(rec.get("p_c1_teff")))
+            if math.isfinite(t) and t > 0]
+    if not opts:
+        return None
+    par = _set_teff_init(base.get("par", {"name": [], "value": [],
+                                          "freeze": []}),
+                         round(min(max(min(opts), tmin), tmax), 1))
+    if par is None:
+        return None
+    out = dict(base)
+    out["name"] = RF_REDDER
+    out["par"] = par
+    return out
+
+
+def loose_candidate(campaign, base):
+    """Copy of the star's winning candidate with a looser sed_outlier
+    rejection threshold."""
+    out = dict(base)
+    out["name"] = RF_LOOSE
+    out["fit"] = {**base.get("fit", {}),
+                  "remove_outliers": campaign["refit"]["loose_outliers"]}
+    return out
+
+
+def binary_candidate(campaign, t1, t2):
+    """Two-component candidate: the refit.binary_grids candidates' first
+    grids stacked, their single-component par blocks translated to c1_/c2_,
+    and the components' initial Teffs set to t1/t2 (clamped per grid)."""
+    byname = {c["name"]: c for c in campaign["candidates"]}
+    srcs = [byname[n] for n in campaign["refit"]["binary_grids"]]
+    grids, bpaths = [], []
+    par = {"name": [], "value": [], "freeze": []}
+    pfull = {"name": [], "value": [], "freeze": [], "min": [], "max": []}
+    for comp, (src, t0) in enumerate(zip(srcs, (t1, t2)), start=1):
+        grids.append(src["griddirectories"][0])
+        for bp in src.get("bpaths", ["./"]):
+            if bp not in bpaths:
+                bpaths.append(bp)
+        tmin, tmax, _, _ = grid_ranges(campaign, src)
+        teff = round(min(max(t0, tmin), tmax), 1)
+        seen_teff = False
+        p = src.get("par", {"name": [], "value": [], "freeze": []})
+        for n, v, f in zip(p["name"], p["value"], p["freeze"]):
+            if n.startswith(("c*_", "c1_")):
+                n = f"c{comp}_" + n.split("_", 1)[1]
+            if n == f"c{comp}_teff":
+                v, f, seen_teff = teff, 0, True
+            par["name"].append(n)
+            par["value"].append(v)
+            par["freeze"].append(f)
+        if not seen_teff:
+            par["name"].append(f"c{comp}_teff")
+            par["value"].append(teff)
+            par["freeze"].append(0)
+        pf = src.get("par_full")
+        if pf:
+            for i, n in enumerate(pf["name"]):
+                if n.startswith(("c*_", "c1_")):
+                    n = f"c{comp}_" + n.split("_", 1)[1]
+                elif comp > 1:
+                    continue          # shared entries (R_55) only once
+                if n in pfull["name"]:
+                    continue
+                pfull["name"].append(n)
+                for key in ("value", "freeze", "min", "max"):
+                    pfull[key].append(pf[key][i])
+    out = {"name": RF_BINARY, "griddirectories": grids, "bpaths": bpaths,
+           "par": par}
+    if pfull["name"]:
+        out["par_full"] = pfull
+    return out
+
+
+def plan_refits(campaign, base, rec):
+    """(trigger reasons, refit candidate dicts) for one star; `base` is the
+    star's winning campaign candidate, `rec` the flat record refit_reasons
+    describes. No triggers -> ([], [])."""
+    reasons = refit_reasons(campaign, rec)
+    if not reasons:
+        return [], []
+    rf = campaign["refit"]
+    fired = set(reasons)
+    cands = []
+    if fired & {"e4455", "sub_wd"}:
+        c = redder_candidate(campaign, base, rec)
+        if c:
+            cands.append(c)
+    if "outliers" in fired:
+        cands.append(loose_candidate(campaign, base))
+    if fired & {"e4455", "outliers", "gap"}:
+        t_fit = _num(rec.get("p_c1_teff"))
+        tg = _num(rec.get("teff_gspphot"))
+        if "gap" in fired and t_fit > 0:
+            t1, t2 = 1.4 * t_fit, 0.7 * t_fit   # hot + cool component
+        elif tg > 0:
+            t1, t2 = tg + rf["binary_dt"], tg - rf["binary_dt"]
+        elif t_fit > 0:
+            t1, t2 = t_fit + rf["binary_dt"], t_fit - rf["binary_dt"]
+        else:
+            t1 = None
+        if t1 is not None:
+            cands.append(binary_candidate(campaign, t1, t2))
+    return reasons, cands
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -759,19 +1037,33 @@ def main():
                          "(default: skip them = resume an interrupted run)")
     ap.add_argument("--no-tui", action="store_true",
                     help="plain status lines instead of the live dashboard")
+    ap.add_argument("--no-refit", action="store_true",
+                    help="skip the targeted refit stage (campaign key "
+                         "'refit')")
+    ap.add_argument("--refit-existing", action="store_true",
+                    help="post-pass over the ALREADY-WRITTEN result tables "
+                         "in out_root: evaluate the refit triggers on the "
+                         "stored rows, refit only the flagged stars and "
+                         "rewrite each table with the adopted best solution "
+                         "(no full refit; --pixels restricts the tables)")
     args = ap.parse_args()
     campaign = load_campaign(args.campaign)
     if args.jobs:
         campaign["jobs"] = args.jobs
     if args.no_premag:
         campaign["premag"] = False
+    if args.no_refit:
+        campaign["refit"]["enable"] = False
 
     work_root = Path(campaign["work_root"])
     out_root = Path(campaign["out_root"])
     out_root.mkdir(parents=True, exist_ok=True)
 
     with Dashboard(enabled=not args.no_tui) as dash:
-        _run_campaign(campaign, args, work_root, out_root, dash)
+        if args.refit_existing:
+            _refit_existing(campaign, args, work_root, out_root, dash)
+        else:
+            _run_campaign(campaign, args, work_root, out_root, dash)
 
 
 def _fit_batch(campaign, pix, stars, work_root, dash, clean):
@@ -821,7 +1113,60 @@ def _fit_batch(campaign, pix, stars, work_root, dash, clean):
     return accepted, nfits
 
 
-def _collect_batch(campaign, pix, stars, accepted, out_base, clean, dash):
+def _adopted(campaign, stardir, accepted):
+    """(winning candidate name, its result, all parsed results) of one
+    star's campaign fits; (None, None, {}) when nothing produced results."""
+    results = {}
+    for cand in campaign["candidates"]:
+        r = parse_result(stardir / f"cand_{cand['name']}")
+        if r is not None:
+            results[cand["name"]] = r
+    if not results:
+        return None, None, results
+    ms = campaign.get("ms_first")
+    if ms and accepted.get(stardir) and ms["candidate"] in results:
+        best = ms["candidate"]
+    else:
+        best = min(results, key=lambda k: quality_key(results[k]))
+    return best, results[best], results
+
+
+def _refit_batch(campaign, pix, stars, accepted, work_root, dash, clean):
+    """Refit stage of one work unit: evaluate the refit triggers on every
+    star's adopted result and run the scheduled refit candidates. Returns
+    ({stardir: (reasons, [refit cand names])}, n_fits)."""
+    if not campaign["refit"]["enable"] or not stars:
+        return {}, 0
+    label = f"pixel {pix}" if pix is not None else "by-id selection"
+    name = f"hpx_{pix:07d}" if pix is not None else "byid"
+    byname = {c["name"]: c for c in campaign["candidates"]}
+    info, cfgs = {}, []
+    for stardir, meta in stars:
+        best, res, _ = _adopted(campaign, stardir, accepted)
+        if res is None:
+            continue
+        reasons, cands = plan_refits(campaign, byname[best],
+                                     {**meta, **res})
+        if reasons:
+            info[stardir] = (reasons, [c["name"] for c in cands])
+        for c in cands:
+            cfgs.append((c["name"],
+                         write_config(campaign, c, stardir, meta)))
+    if not cfgs:
+        return info, 0
+    cfgs.sort(key=lambda t: t[0])   # group by candidate: rare grid reloads
+    paths = [p for _, p in cfgs]
+    dash.set_phase(f"{label}: refits ({len(info)} flagged stars)",
+                   len(paths), count_stars=False)
+    run_multi(campaign, paths, work_root / "logs" / f"{name}_refit", dash,
+              clean)
+    dash.log(f"{label}: refit stage ran {len(paths)} fit(s) on "
+             f"{len(info)} flagged star(s)")
+    return info, len(paths)
+
+
+def _collect_batch(campaign, pix, stars, accepted, refits, out_base, clean,
+                   dash):
     """Collect one work unit's results, pick the best candidate per star and
     write the unit's output table (this is what marks the unit done for the
     resume logic)."""
@@ -842,7 +1187,8 @@ def _collect_batch(campaign, pix, stars, accepted, out_base, clean, dash):
                "source_id": meta["source_id"],
                "ra": meta["ra"], "dec": meta["dec"],
                "ruwe": meta["ruwe"],
-               "n_good_bands": meta["n_good_bands"]}
+               "n_good_bands": meta["n_good_bands"],
+               "E4455_3d": meta.get("E4455_3d", NAN)}
         if ms:
             row["ms_accepted"] = bool(accepted.get(stardir, False))
         for name in (c["name"] for c in campaign["candidates"]):
@@ -851,13 +1197,26 @@ def _collect_batch(campaign, pix, stars, accepted, out_base, clean, dash):
                 r["norm_chi_red"] if r else NAN
             row[f"cand_{name}_chisqr_reduced"] = \
                 r["chisqr_reduced"] if r else NAN
-        if ms and accepted.get(stardir):
-            row["best_candidate"] = ms["candidate"]
-            row.update(results[ms["candidate"]])
-        elif results:
-            best = min(results, key=lambda k: quality_key(results[k]))
+        # refit stage: record the fired triggers, parse the refit results
+        # and let them compete with the adopted campaign result
+        reasons, rf_names = refits.get(stardir, ((), ()))
+        row["refit_reasons"] = ",".join(reasons)
+        rf_results = {}
+        for name in rf_names:
+            r = parse_result(stardir / f"cand_{name}")
+            if r is not None:
+                rf_results[name] = r
+                row[f"cand_{name}_norm_chi_red"] = r["norm_chi_red"]
+                row[f"cand_{name}_chisqr_reduced"] = r["chisqr_reduced"]
+        if ms and accepted.get(stardir) and ms["candidate"] in results:
+            pool = {ms["candidate"]: results[ms["candidate"]]}
+        else:
+            pool = dict(results)
+        pool.update(rf_results)
+        if pool:
+            best = min(pool, key=lambda k: quality_key(pool[k]))
             row["best_candidate"] = best
-            row.update(results[best])
+            row.update(pool[best])
         else:
             row["best_candidate"] = ""
         rows.append(row)
@@ -900,12 +1259,16 @@ def _run_campaign(campaign, args, work_root, out_root, dash):
             prepared_batches(campaign, sel, pending, work_root, dash.log)):
         n_units += 1
         tot_skip += n_skip
-        accepted = {}
+        accepted, refits = {}, {}
         if stars:
             accepted, nfits = _fit_batch(campaign, pix, stars, work_root,
                                          dash, clean)
             tot_fits += nfits
-        _collect_batch(campaign, pix, stars, accepted, base, clean, dash)
+            refits, nfits = _refit_batch(campaign, pix, stars, accepted,
+                                         work_root, dash, clean)
+            tot_fits += nfits
+        _collect_batch(campaign, pix, stars, accepted, refits, base, clean,
+                       dash)
         tot_stars += len(stars)
         dash.tick(force=True)
     dt = time.time() - t0
@@ -915,6 +1278,124 @@ def _run_campaign(campaign, args, work_root, out_root, dash):
     if n_units < len(pending):
         dash.log("hit the max_stars budget -- rerun the same command to "
                  "continue with the remaining pixels")
+
+
+def _refit_existing(campaign, args, work_root, out_root, dash):
+    """--refit-existing: post-pass over the already-written per-pixel result
+    tables. Per table: evaluate the refit triggers on every stored row (the
+    reddening survey value + GSP-Phot prior are rejoined from the SED/Gaia
+    tables, since old tables predate the E4455_3d column), re-prepare and
+    refit only the flagged stars, and rewrite the table (atomically) with
+    the best solution adopted per star. Rows that already carry a
+    refit_reasons entry (from a run with the refit stage) are skipped, so
+    the pass is resumable/idempotent."""
+    tables = sorted(out_root.glob("hpx_*.parquet"))
+    if args.pixels:
+        want = {f"hpx_{p:07d}.parquet" for p in args.pixels}
+        tables = [t for t in tables if t.name in want]
+    if not tables:
+        dash.log("refit-existing: no hpx_*.parquet result tables found")
+        return
+    ensure_mag_grids(campaign, dash)
+    import pyarrow.parquet as pq
+    byname = {c["name"]: c for c in campaign["candidates"]}
+    clean = not args.keep_work and (args.clean or campaign["clean"])
+    t0 = time.time()
+    tot_flag = tot_fits = tot_adopt = 0
+    for tbl in tables:
+        pix = int(tbl.stem[4:])
+        rows = pq.read_table(tbl).to_pylist()
+        todo = [r for r in rows
+                if r.get("best_candidate")
+                and not str(r["best_candidate"]).startswith("rf_")
+                and not r.get("refit_reasons")]
+        if not todo:
+            dash.log(f"{tbl.name}: nothing to check")
+            continue
+        dash.set_phase(f"pixel {pix}: checking {len(todo)} stars", None,
+                       count_stars=False, fits=False)
+        # rejoin the SED pixel (reddening survey value, GSP-Phot prior;
+        # also the source rows for re-preparing the flagged stars)
+        srows = {int(r["u_obj_id"]): r
+                 for r in sed_local.pixel_rows(campaign["sed_dir"], pix)}
+        sub = [srows[int(r["u_obj_id"])] for r in todo
+               if int(r["u_obj_id"]) in srows]
+        if campaign["gaia_store"]:
+            sed_local.attach_gaia(sub, campaign["gaia_store"], pix)
+        if campaign["reddening"] == "table":
+            sed_local.attach_reddening_table(
+                sub, campaign["reddening_tables"], pix)
+        pixdir = work_root / "refit" / f"hpx_{pix:07d}"
+        cfgs, per_star = [], {}
+        for row in todo:
+            uid = int(row["u_obj_id"])
+            srow = srows.get(uid)
+            rec = dict(row)
+            if srow:
+                for k in ("E4455_3d", "E4455_los_3d", "teff_gspphot"):
+                    if k not in rec or not math.isfinite(_num(rec.get(k))):
+                        rec[k] = srow.get(k)
+            base = byname.get(row["best_candidate"])
+            if base is None:
+                continue
+            reasons, cands = plan_refits(campaign, base, rec)
+            if not reasons:
+                row["refit_reasons"] = ""
+                continue
+            row["refit_reasons"] = ",".join(reasons)
+            tot_flag += 1
+            if not cands or srow is None:
+                continue
+            meta = sed_local.prepare_star(
+                srow, pixdir / str(uid), campaign["distance"],
+                campaign["reddening"], campaign["keep_blends"],
+                campaign["min_points"])
+            if meta is None:
+                continue
+            for c in cands:
+                cfgs.append((c["name"], write_config(campaign, c,
+                                                     pixdir / str(uid),
+                                                     meta)))
+            per_star[uid] = (row, pixdir / str(uid),
+                             [c["name"] for c in cands])
+        if cfgs:
+            cfgs.sort(key=lambda t: t[0])
+            paths = [p for _, p in cfgs]
+            dash.set_phase(f"pixel {pix}: refits ({len(per_star)} flagged "
+                           f"stars)", len(paths), count_stars=False)
+            run_multi(campaign, paths,
+                      work_root / "logs" / f"hpx_{pix:07d}_refit", dash,
+                      clean)
+            tot_fits += len(paths)
+        n_adopt = 0
+        for uid, (row, stardir, names) in per_star.items():
+            pool = {"": {"norm_chi_red": _num(row.get("norm_chi_red")),
+                         "chisqr_reduced": _num(row.get("chisqr_reduced"))}}
+            for name in names:
+                r = parse_result(stardir / f"cand_{name}")
+                if r is not None:
+                    pool[name] = r
+                    row[f"cand_{name}_norm_chi_red"] = r["norm_chi_red"]
+                    row[f"cand_{name}_chisqr_reduced"] = r["chisqr_reduced"]
+            best = min(pool, key=lambda k: quality_key(pool[k]))
+            if best:              # "" = the stored solution stays adopted
+                row["best_candidate"] = best
+                row.update(pool[best])
+                n_adopt += 1
+            if clean:
+                shutil.rmtree(stardir, ignore_errors=True)
+        if clean:
+            shutil.rmtree(pixdir, ignore_errors=True)
+        tot_adopt += n_adopt
+        # atomic rewrite: never leave a half-written table behind
+        tmp = tbl.parent / ("_tmp_" + tbl.stem)
+        write_table(rows, tmp, dash.log)
+        os.replace(tmp.with_suffix(".parquet"), tbl)
+        dash.log(f"{tbl.name}: {len(per_star)} stars refit, {n_adopt} "
+                 f"adopted a refit solution")
+    dash.log(f"refit-existing: {len(tables)} table(s), {tot_flag} stars "
+             f"flagged, {tot_fits} refits, {tot_adopt} adoptions in "
+             f"{_fmt_dur(time.time() - t0)}")
 
 
 def _fmt_dur(seconds):

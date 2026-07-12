@@ -21,6 +21,8 @@ p_c1_<name>). `--list` shows every available column.
 
 Examples:
   python scripts/bulk_plot.py out/ --hrd --color best_candidate
+  python scripts/bulk_plot.py out/ --hrd --component 2   # companion HRD
+  python scripts/bulk_plot.py out/ --hrd --where "refit_reasons != ''"
   python scripts/bulk_plot.py out/ --hrd --debug configs/bulk_campaign.json
   python scripts/bulk_plot.py out/ -x R -y M --log-x --log-y --errors
   python scripts/bulk_plot.py out/ -x teff -y HE --color best_candidate
@@ -70,14 +72,19 @@ def load_results(paths):
     return pd.concat(frames, ignore_index=True)
 
 
-def resolve_column(df, name):
-    """Map a (shorthand) name to a DataFrame column: exact, p_<name>,
-    p_c1_<name>."""
-    for cand in (name, f"p_{name}", f"p_c1_{name}"):
+def resolve_column(df, name, comp=None):
+    """Map a (shorthand) name to a DataFrame column. Default: exact,
+    p_<name>, p_c1_<name>; with --component N the per-component column
+    p_c<N>_<name> is preferred (so 'teff' means component N's Teff)."""
+    if comp:
+        order = (f"p_c{comp}_{name}", name, f"p_{name}")
+    else:
+        order = (name, f"p_{name}", "p_c1_" + name)
+    for cand in order:
         if cand in df.columns:
             return cand
-    sys.exit(f"bulk_plot: no column for '{name}' (tried {name}, p_{name}, "
-             f"p_c1_{name}); see --list")
+    sys.exit(f"bulk_plot: no column for '{name}' (tried "
+             f"{', '.join(order)}); see --list")
 
 
 # axis labels for the common fit parameters (fallback: the column name)
@@ -105,7 +112,15 @@ _LABELS = {
 
 
 def axis_label(col):
-    return _LABELS.get(col, col)
+    if col in _LABELS:
+        return _LABELS[col]
+    import re
+    m = re.match(r"p_c(\d+)_(.+)", col)
+    if m and m.group(1) != "1":
+        base = _LABELS.get(f"p_c1_{m.group(2)}")
+        if base:
+            return f"{base} (comp {m.group(1)})"
+    return col
 
 
 def error_arrays(df, col, values):
@@ -272,6 +287,11 @@ def main():
                     help="HRD preset: L (log scale) over Teff (log scale, "
                          "decreasing rightward); -x/-y still override the "
                          "columns")
+    ap.add_argument("--component", "-C", type=int, metavar="N",
+                    help="plot component N's parameters: shorthands resolve "
+                         "to p_c<N>_<name> first (e.g. --hrd --component 2 "
+                         "= the HRD of the fitted companions; stars without "
+                         "a two-component solution drop out automatically)")
     ap.add_argument("--color", "-c",
                     help="third column as colour: numeric -> viridis "
                          "colourbar, categorical (best_candidate, grid, "
@@ -342,11 +362,12 @@ def main():
         if df.empty:
             sys.exit("bulk_plot: --where filter matches no stars")
 
-    xcol, ycol = resolve_column(df, a.x), resolve_column(df, a.y)
+    xcol = resolve_column(df, a.x, a.component)
+    ycol = resolve_column(df, a.y, a.component)
     x = df[xcol].to_numpy(float)
     y = df[ycol].to_numpy(float)
     good = np.isfinite(x) & np.isfinite(y)
-    ccol = resolve_column(df, a.color) if a.color else None
+    ccol = resolve_column(df, a.color, a.component) if a.color else None
     if ccol is not None and df[ccol].dtype.kind in "fc":
         good &= np.isfinite(df[ccol].to_numpy(float))
     df, x, y = df[good], x[good], y[good]
