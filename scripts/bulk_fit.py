@@ -88,6 +88,7 @@ import argparse
 import importlib.util
 import json
 import math
+import multiprocessing
 import os
 import queue
 import shutil
@@ -95,6 +96,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -219,6 +221,12 @@ def load_campaign(path):
     if c["jobs"] in (None, 0, "auto"):
         c["jobs"] = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") \
             else (os.cpu_count() or 4)
+    # prep workers: parallel parquet->row conversion + per-star file writes
+    # in the prefetch stage (0 or 1 = serial, the pre-round-4 behaviour)
+    c.setdefault("prep_jobs", "auto")
+    if c["prep_jobs"] in (None, "auto"):
+        c["prep_jobs"] = min(8, c["jobs"])
+    c["prep_jobs"] = int(c["prep_jobs"])
     c.setdefault("premag", True)  # build/refresh mag grids before fitting
     c.setdefault("clean", True)   # delete per-star workdirs after collection
     c.setdefault("distance", "parallax")     # parallax | bj_geo | bj_pgeo
@@ -453,37 +461,16 @@ def plan_batches(campaign, args, out_root, dash):
     return sel, pending, est
 
 
-def load_batch(campaign, sel, work_root, pix, limit, log):
-    """Load, filter, join and prepare ONE work unit (a pixel, or the by-id
-    selection when pix is None). Returns ([(stardir, meta)], n_selected,
-    n_skipped). Runs in the prefetch thread; only log() touches the UI."""
-    sed = campaign["sed_dir"]
-    t0 = time.time()
-    if pix is None:
-        rows = []
-        for uid in sel["ids"]:
-            row = sed_local.row_by_id(sed, uid)
-            if row is None:
-                log(f"WARNING: u_obj_id {uid} not in {sed}")
-            elif _passes(sel, row):
-                rows.append(row)
-    else:
-        rows = [r for r in sed_local.pixel_rows(sed, pix) if _passes(sel, r)]
-    if limit is not None:
-        rows = rows[:max(limit, 0)]
-    label = f"pixel {pix}" if pix is not None else "by-id selection"
-    if campaign["gaia_store"]:
-        if pix is None:  # by-id selection: rows carry their own pixel
-            for row in rows:
-                sed_local.attach_gaia([row], campaign["gaia_store"],
-                                      row["_pixel"])
-        else:
-            sed_local.attach_gaia(rows, campaign["gaia_store"], pix)
-    if campaign["reddening"] == "table":
-        sed_local.attach_reddening_table(
-            rows, campaign["reddening_tables"], pix)
-    pixdir = work_root / (f"hpx_{pix:07d}" if pix is not None else "byid")
-    stars, n_skip = [], 0
+def _prep_rows(campaign, rows, pixdir):
+    """Prepare joined rows into per-star dirs, pre-writing EVERY candidate's
+    config alongside (configs only depend on the meta; writing them here --
+    in the parallel prep workers, overlapped with the previous unit's fits --
+    keeps all per-star file writes off the serial fit-phase critical path,
+    where 20k of them contend with the collector's cleanup for the disk).
+    Returns ([(stardir, meta)], {stardir: {candidate name: config path}},
+    n_skipped)."""
+    ms = campaign.get("ms_first")
+    stars, cfgs, n_skip = [], {}, 0
     for row in rows:
         stardir = pixdir / str(int(row["u_obj_id"]))
         meta = sed_local.prepare_star(
@@ -491,24 +478,104 @@ def load_batch(campaign, sel, work_root, pix, limit, log):
             campaign["keep_blends"], campaign["min_points"])
         if meta is None:
             n_skip += 1
+            continue
+        stars.append((stardir, meta))
+        percand = {}
+        for cand in campaign["candidates"]:
+            if ms and cand["name"] == ms["candidate"]:
+                cand = ms_candidate_for_star(campaign, cand, meta)
+            percand[cand["name"]] = write_config(campaign, cand, stardir,
+                                                 meta)
+        cfgs[stardir] = percand
+    return stars, cfgs, n_skip
+
+
+def _prep_chunk(campaign, sel, pix, lo, hi, pixdir):
+    """Prep-pool worker: rows [lo, hi) of one pixel file -> filtered, joined
+    and prepared per-star dirs (spawn workers rebuild the module state the
+    main process set up in load_campaign: the catalogs_use lookup)."""
+    if campaign["catalogs"] and sed_local._catalogs is None:
+        sed_local.load_catalogs(campaign["catalogs"])
+    rows = [r for r in sed_local.pixel_rows_slice(campaign["sed_dir"], pix,
+                                                  lo, hi)
+            if _passes(sel, r)]
+    if campaign["gaia_store"]:
+        sed_local.attach_gaia(rows, campaign["gaia_store"], pix)
+    if campaign["reddening"] == "table":
+        sed_local.attach_reddening_table(
+            rows, campaign["reddening_tables"], pix)
+    stars, cfgs, n_skip = _prep_rows(campaign, rows, Path(pixdir))
+    return stars, cfgs, len(rows), n_skip
+
+
+def load_batch(campaign, sel, work_root, pix, limit, log, pool=None):
+    """Load, filter, join and prepare ONE work unit (a pixel, or the by-id
+    selection when pix is None). Returns ([(stardir, meta)],
+    {stardir: {candidate: config path}}, n_selected, n_skipped). Runs in the
+    prefetch thread; only log() touches the UI. With `pool`, a full pixel is
+    prepped in parallel chunks (the by-id / max_stars paths stay serial: the
+    star budget is order-dependent)."""
+    sed = campaign["sed_dir"]
+    t0 = time.time()
+    label = f"pixel {pix}" if pix is not None else "by-id selection"
+    pixdir = work_root / (f"hpx_{pix:07d}" if pix is not None else "byid")
+    if pix is not None and pool is not None and limit is None:
+        nrows = sed_local.pixel_nrows(sed, pix)
+        nchunks = max(1, min(campaign["prep_jobs"],
+                             (nrows + 999) // 1000))
+        step = (nrows + nchunks - 1) // nchunks
+        futs = [pool.submit(_prep_chunk, campaign, sel, pix, lo,
+                            min(lo + step, nrows), str(pixdir))
+                for lo in range(0, nrows, step)]
+        stars, cfgs, n_sel, n_skip = [], {}, 0, 0
+        for f in futs:
+            s, m, ns, nk = f.result()
+            stars += s
+            cfgs.update(m)
+            n_sel += ns
+            n_skip += nk
+    else:
+        if pix is None:
+            rows = []
+            for uid in sel["ids"]:
+                row = sed_local.row_by_id(sed, uid)
+                if row is None:
+                    log(f"WARNING: u_obj_id {uid} not in {sed}")
+                elif _passes(sel, row):
+                    rows.append(row)
         else:
-            stars.append((stardir, meta))
+            rows = [r for r in sed_local.pixel_rows(sed, pix)
+                    if _passes(sel, r)]
+        if limit is not None:
+            rows = rows[:max(limit, 0)]
+        if campaign["gaia_store"]:
+            if pix is None:  # by-id selection: rows carry their own pixel
+                for row in rows:
+                    sed_local.attach_gaia([row], campaign["gaia_store"],
+                                          row["_pixel"])
+            else:
+                sed_local.attach_gaia(rows, campaign["gaia_store"], pix)
+        if campaign["reddening"] == "table":
+            sed_local.attach_reddening_table(
+                rows, campaign["reddening_tables"], pix)
+        stars, cfgs, n_skip = _prep_rows(campaign, rows, pixdir)
+        n_sel = len(rows)
     log(f"{label}: prepared {len(stars)} stars ({n_skip} skipped: fewer "
         f"than {campaign['min_points']} usable points) in "
         f"{time.time() - t0:.1f}s")
-    return stars, len(rows), n_skip
+    return stars, cfgs, n_sel, n_skip
 
 
-def prepared_batches(campaign, sel, pending, work_root, log):
+def prepared_batches(campaign, sel, pending, work_root, log, pool=None):
     """Generator over the prepared work units: (pix, out_base, stars,
-    n_skip). Enforces the global max_stars budget across units."""
+    cfgs, n_skip). Enforces the global max_stars budget across units."""
     left = sel.get("max_stars")
     for pix, base in pending:
-        stars, n_sel, n_skip = load_batch(campaign, sel, work_root, pix,
-                                          left, log)
+        stars, cfgs, n_sel, n_skip = load_batch(campaign, sel, work_root,
+                                                pix, left, log, pool)
         if left is not None:
             left -= n_sel
-        yield pix, base, stars, n_skip
+        yield pix, base, stars, cfgs, n_skip
         if left is not None and left <= 0:
             return
 
@@ -580,7 +647,8 @@ def ensure_mag_grids(campaign, dash):
         cmd = [campaign["sedfit"], "--premag", gdir, campaign["refdata"],
                *boxes]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
+                                stderr=subprocess.STDOUT, text=True,
+                                env=_sedfit_env())
         phase = False
         done = 0
         for line in proc.stdout:
@@ -608,6 +676,15 @@ def ensure_mag_grids(campaign, dash):
 # sedfit configs + execution
 # ---------------------------------------------------------------------------
 
+def _sedfit_env():
+    """sedfit links conda's OpenBLAS (via GSL), which spawns one spin-waiting
+    thread per core in EVERY sedfit process; with `jobs` processes that
+    oversubscribes the machine jobs-fold, and the spinning alone costs ~30%
+    of the per-fit CPU. The fits' BLAS calls are tiny -- pin to one thread."""
+    return {**os.environ,
+            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+
+
 def write_config(campaign, cand, stardir, meta):
     """One sedfit config for (star, candidate); returns its path."""
     fit = {**campaign["fit"], **cand.get("fit", {})}
@@ -634,6 +711,7 @@ def write_config(campaign, cand, stardir, meta):
     # run's output (by the progress polling AND by parse_result)
     stale = stardir / f"cand_{cand['name']}" / "photometry_results.txt"
     stale.unlink(missing_ok=True)
+    _parse_cache.pop(str(stardir / f"cand_{cand['name']}"), None)
     return path
 
 
@@ -659,7 +737,7 @@ def run_multi(campaign, config_paths, log_dir, dash=None, clean=False):
         log = open(log_dir / f"job_{i}.log", "w")
         procs.append((subprocess.Popen(
             [campaign["sedfit"], "--multi", str(lst)],
-            stdout=log, stderr=subprocess.STDOUT), log))
+            stdout=log, stderr=subprocess.STDOUT, env=_sedfit_env()), log))
 
     # cand_X.json -> cand_X/photometry_results.txt written on fit completion
     pending = {p: p.parent / p.stem / "photometry_results.txt"
@@ -715,9 +793,24 @@ def _header_kv(lines):
     return kv
 
 
+# one candidate run is fitted once but parsed up to 4x (MS acceptance,
+# refit planning, collection); the result file never changes in between, so
+# memoize by outdir. write_config invalidates the entry when a candidate is
+# (re)scheduled; the collect/refit cleanup pops the finished stars' entries.
+_parse_cache = {}
+
+
 def parse_result(outdir):
     """photometry_results.txt (+ stellar MC files) of one candidate run ->
-    flat dict, or None if the fit did not produce results."""
+    flat dict, or None if the fit did not produce results. Cached per
+    outdir; callers must not mutate the returned dict."""
+    key = str(outdir)
+    if key not in _parse_cache:
+        _parse_cache[key] = _parse_result_uncached(outdir)
+    return _parse_cache[key]
+
+
+def _parse_result_uncached(outdir):
     f = Path(outdir) / "photometry_results.txt"
     if not f.exists():
         return None
@@ -1066,27 +1159,33 @@ def main():
             _run_campaign(campaign, args, work_root, out_root, dash)
 
 
-def _fit_batch(campaign, pix, stars, work_root, dash, clean):
+def _fit_batch(campaign, pix, stars, cfgs, work_root, dash, clean):
     """Fit the prepared stars of one work unit; returns ({stardir:
     ms_accepted}, n_fits). MS-first semantics as before, scoped to the
-    unit."""
+    unit. All candidate configs come pre-written from the prep stage
+    (cfgs: {stardir: {candidate: path}}); the fallback write covers stars
+    prepped by older paths."""
     label = f"pixel {pix}" if pix is not None else "by-id selection"
     name = f"hpx_{pix:07d}" if pix is not None else "byid"
     ms = campaign.get("ms_first")
+
+    def cfg_for(cand, stardir, meta, per_star=None):
+        return (cfgs.get(stardir, {}).get(cand["name"])
+                or write_config(campaign, per_star or cand, stardir, meta))
+
     accepted = {}
     nfits = 0
     if ms:
         mscand = next(c for c in campaign["candidates"]
                       if c["name"] == ms["candidate"])
-        cfgs = [write_config(campaign,
-                             ms_candidate_for_star(campaign, mscand, meta),
-                             stardir, meta)
-                for stardir, meta in stars]
+        run = [cfg_for(mscand, stardir, meta,
+                       ms_candidate_for_star(campaign, mscand, meta))
+               for stardir, meta in stars]
         dash.set_phase(f"{label}: MS-first fits ('{ms['candidate']}')",
-                       len(cfgs), count_stars=False)
-        run_multi(campaign, cfgs, work_root / "logs" / f"{name}_ms", dash,
+                       len(run), count_stars=False)
+        run_multi(campaign, run, work_root / "logs" / f"{name}_ms", dash,
                   clean)
-        nfits += len(cfgs)
+        nfits += len(run)
         for stardir, meta in stars:
             r = parse_result(stardir / f"cand_{ms['candidate']}")
             accepted[stardir] = ms_accept(r, ms)
@@ -1095,21 +1194,21 @@ def _fit_batch(campaign, pix, stars, work_root, dash, clean):
         dash.log(f"{label}: MS-first accepted {n_acc}/{len(stars)} stars")
         rest = [c for c in campaign["candidates"]
                 if c["name"] != ms["candidate"]]
-        cfgs = [write_config(campaign, cand, stardir, meta)
-                for cand in rest
-                for stardir, meta in stars if not accepted[stardir]]
-        if cfgs:
-            dash.set_phase(f"{label}: remaining candidates", len(cfgs))
-            run_multi(campaign, cfgs, work_root / "logs" / f"{name}_rest",
+        run = [cfg_for(cand, stardir, meta)
+               for cand in rest
+               for stardir, meta in stars if not accepted[stardir]]
+        if run:
+            dash.set_phase(f"{label}: remaining candidates", len(run))
+            run_multi(campaign, run, work_root / "logs" / f"{name}_rest",
                       dash, clean)
-            nfits += len(cfgs)
+            nfits += len(run)
     else:
-        cfgs = [write_config(campaign, cand, stardir, meta)
-                for cand in campaign["candidates"]
-                for stardir, meta in stars]
-        dash.set_phase(f"{label}: fitting all candidates", len(cfgs))
-        run_multi(campaign, cfgs, work_root / "logs" / name, dash, clean)
-        nfits += len(cfgs)
+        run = [cfg_for(cand, stardir, meta)
+               for cand in campaign["candidates"]
+               for stardir, meta in stars]
+        dash.set_phase(f"{label}: fitting all candidates", len(run))
+        run_multi(campaign, run, work_root / "logs" / name, dash, clean)
+        nfits += len(run)
     return accepted, nfits
 
 
@@ -1165,19 +1264,56 @@ def _refit_batch(campaign, pix, stars, accepted, work_root, dash, clean):
     return info, len(paths)
 
 
+class _Collector:
+    """Runs _collect_batch on a background thread so one unit's collection
+    (result parsing, row building, cleanup, table write) overlaps the next
+    unit's fits -- the main thread spends the fit phase sleeping in
+    run_multi's poll loop, so the GIL is available. Worker errors re-raise
+    on the next submit() or on close()."""
+
+    def __init__(self):
+        self._q = queue.Queue(maxsize=2)
+        self._err = []
+        self._t = threading.Thread(target=self._worker, daemon=True)
+        self._t.start()
+
+    def _worker(self):
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            if self._err:      # poisoned: drain so submit() never blocks
+                continue
+            try:
+                _collect_batch(*item)
+            except BaseException as e:
+                self._err.append(e)
+
+    def _check(self):
+        if self._err:
+            raise self._err[0]
+
+    def submit(self, *args):
+        self._check()
+        self._q.put(args)
+
+    def close(self):
+        self._q.put(None)
+        self._t.join()
+        self._check()
+
+
 def _collect_batch(campaign, pix, stars, accepted, refits, out_base, clean,
                    dash):
     """Collect one work unit's results, pick the best candidate per star and
     write the unit's output table (this is what marks the unit done for the
-    resume logic)."""
+    resume logic). Runs on the _Collector thread during the next unit's
+    fits: only dash.log (thread-safe) touches the UI."""
     label = f"pixel {pix}" if pix is not None else "by-id selection"
     ms = campaign.get("ms_first")
-    dash.set_phase(f"{label}: collecting results", len(stars),
-                   count_stars=False, fits=False)
+    cand_names = [c["name"] for c in campaign["candidates"]]
     rows = []
     for stardir, meta in stars:
-        dash.step()
-        dash.tick()
         results = {}
         for cand in campaign["candidates"]:
             r = parse_result(stardir / f"cand_{cand['name']}")
@@ -1220,11 +1356,13 @@ def _collect_batch(campaign, pix, stars, accepted, refits, out_base, clean,
         else:
             row["best_candidate"] = ""
         rows.append(row)
-        if clean:
-            shutil.rmtree(stardir, ignore_errors=True)
+        for name in cand_names + list(rf_names):
+            _parse_cache.pop(str(stardir / f"cand_{name}"), None)
     if clean and stars:
-        # every stardir of this unit is gone -- drop the (empty) pixel dir
-        # too so a full-catalogue run doesn't leave one dir per pixel behind
+        # one recursive delete of the whole pixel dir (NOT one rmtree per
+        # star: 20k of those contend with the next unit's config writes and
+        # prep for the disk). Before write_table: the table marks the unit
+        # done for the resume logic, so its work tree must already be gone.
         shutil.rmtree(stars[0][0].parent, ignore_errors=True)
     write_table(rows, out_base, dash.log)
 
@@ -1248,29 +1386,42 @@ def _run_campaign(campaign, args, work_root, out_root, dash):
                  "per-star dir (fine for debugging, not for large runs)")
 
     # ---- 2. per-unit pipeline: load+join+prepare in a background thread
-    #         (one unit ahead), fit + collect + write in the main thread.
-    #         Each unit's table is written before the next unit's fits, so
-    #         an interrupted campaign resumes at the unit that was running.
+    #         (one unit ahead, its per-star work fanned out over the prep
+    #         pool), fits in the main thread, collect+write on the collector
+    #         thread (overlapping the NEXT unit's fits). An interrupted
+    #         campaign resumes at the units whose tables were not yet
+    #         written (at most the 1-2 still in flight are refit).
+    prep_pool = (ProcessPoolExecutor(
+        max_workers=campaign["prep_jobs"],
+        mp_context=multiprocessing.get_context("spawn"))
+        if campaign["prep_jobs"] > 1 else None)
+    collector = _Collector()
     t0 = time.time()
     tot_stars = tot_fits = tot_skip = n_units = 0
     dash.set_phase("preparing the first work unit", None, count_stars=False,
                    fits=False)
-    for pix, base, stars, n_skip in prefetched(
-            prepared_batches(campaign, sel, pending, work_root, dash.log)):
-        n_units += 1
-        tot_skip += n_skip
-        accepted, refits = {}, {}
-        if stars:
-            accepted, nfits = _fit_batch(campaign, pix, stars, work_root,
-                                         dash, clean)
-            tot_fits += nfits
-            refits, nfits = _refit_batch(campaign, pix, stars, accepted,
-                                         work_root, dash, clean)
-            tot_fits += nfits
-        _collect_batch(campaign, pix, stars, accepted, refits, base, clean,
-                       dash)
-        tot_stars += len(stars)
-        dash.tick(force=True)
+    try:
+        for pix, base, stars, cfgs, n_skip in prefetched(
+                prepared_batches(campaign, sel, pending, work_root,
+                                 dash.log, prep_pool)):
+            n_units += 1
+            tot_skip += n_skip
+            accepted, refits = {}, {}
+            if stars:
+                accepted, nfits = _fit_batch(campaign, pix, stars, cfgs,
+                                             work_root, dash, clean)
+                tot_fits += nfits
+                refits, nfits = _refit_batch(campaign, pix, stars, accepted,
+                                             work_root, dash, clean)
+                tot_fits += nfits
+            collector.submit(campaign, pix, stars, accepted, refits, base,
+                             clean, dash)
+            tot_stars += len(stars)
+            dash.tick(force=True)
+        collector.close()   # last unit's table written before the summary
+    finally:
+        if prep_pool:
+            prep_pool.shutdown(wait=False, cancel_futures=True)
     dt = time.time() - t0
     dash.log(f"campaign: {tot_stars} stars fitted ({tot_fits} fits, "
              f"{tot_skip} stars skipped) in {n_units} work unit(s), "
@@ -1382,6 +1533,8 @@ def _refit_existing(campaign, args, work_root, out_root, dash):
                 row["best_candidate"] = best
                 row.update(pool[best])
                 n_adopt += 1
+            for name in names:
+                _parse_cache.pop(str(stardir / f"cand_{name}"), None)
             if clean:
                 shutil.rmtree(stardir, ignore_errors=True)
         if clean:

@@ -141,12 +141,12 @@ class FitFunction {
   std::uint64_t filters_hash_ = 0;
   bool mag_active_ = false;
   struct MagRow {
-    int row;     // db entry
-    int band;    // index into the grid's mag band table
-    bool hbeta;  // skip the AB reference constant
+    int row;                // db entry
+    std::vector<int> band;  // index into each component grid's mag band table
+    bool hbeta;             // skip the AB reference constant
   };
   std::vector<MagRow> mag_rows_;
-  mutable ModelGrid::MagStencil mag_stencil_;
+  mutable std::vector<ModelGrid::MagStencil> mag_stencils_;  // per component
   // per-component interpolation of grid lambda -> l_uni (for multi-grid)
   struct Resample {
     std::vector<int> j0, j1;

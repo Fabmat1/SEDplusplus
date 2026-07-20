@@ -448,6 +448,14 @@ def pixel_rows(sed_dir, pixel):
     return pq.read_table(f).to_pylist()
 
 
+def pixel_rows_slice(sed_dir, pixel, lo, hi):
+    """Rows [lo, hi) of one HEALPix pixel file as dicts. The columnar file
+    read is cheap; the dict conversion of the ~340 columns is the expensive
+    part, and slicing it is what lets bulk_fit prep a pixel in parallel."""
+    f = Path(sed_dir) / f"hpx_{pixel:07d}.parquet"
+    return pq.read_table(f).slice(lo, hi - lo).to_pylist()
+
+
 def pixel_nrows(sed_dir, pixel):
     """Row count of one pixel file (parquet metadata only; cheap)."""
     f = Path(sed_dir) / f"hpx_{pixel:07d}.parquet"

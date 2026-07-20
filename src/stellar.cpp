@@ -281,6 +281,26 @@ StellarMCResult stellar_mc(const StellarMCInput& in) {
 
 ModeHDI gaia_distance_mc(double parallax, double parallax_error,
                          double confidence, long n_mc, unsigned long seed) {
+  if (n_mc < 4) {
+    // nMC = 0 (bulk fast path): analytic quantiles instead of the MC.
+    // d = 1e3/plx is monotonic in plx, so the central interval maps to the
+    // parallax interval plx -+ z*sigma with z the two-sided normal quantile
+    // of `confidence` (Newton on erf). Like the MC, no positivity filter:
+    // a weak parallax (plx - z*sigma <= 0) yields a nonsensical upper bound.
+    double z = 1.0;
+    for (int i = 0; i < 50; ++i) {
+      double step = (std::erf(z * M_SQRT1_2) - confidence) /
+                    (std::exp(-0.5 * z * z) * std::sqrt(2.0 / M_PI));
+      z -= step;
+      if (std::abs(step) < 1e-12) break;
+    }
+    ModeHDI s{};
+    s.mode = s.median = 1e3 / parallax;
+    s.HDI_lo = s.quantile_lo = 1e3 / (parallax + z * parallax_error);
+    s.HDI_hi = s.quantile_hi = 1e3 / (parallax - z * parallax_error);
+    s.p_s = s.p_a = 0.0;
+    return s;
+  }
   std::mt19937_64 rng(seed);
   std::normal_distribution<double> gauss(0.0, 1.0);
   // photometry.sl:939-940: no positivity filter on the parallax draws.
