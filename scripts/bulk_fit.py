@@ -1607,6 +1607,13 @@ def run_multi(campaign, config_paths, log_dir, dash=None, clean=False):
     With `clean`, log_dir is deleted when every fit succeeded; the logs of
     units with failures/missing results are kept for debugging."""
     jobs = max(1, int(campaign["jobs"]))
+    # Every sedfit process reloads the grids it needs (~120 ms with the mag
+    # grids) against ~13 ms for the fit itself, so splitting a small batch
+    # over all `jobs` processes spends far more on startup than on fitting.
+    # Give each process at least MIN_PER_JOB fits before adding another; a
+    # full campaign unit has thousands, so this leaves it at `jobs` exactly.
+    MIN_PER_JOB = 16
+    jobs = max(1, min(jobs, -(-len(config_paths) // MIN_PER_JOB)))
     log_dir.mkdir(parents=True, exist_ok=True)
     chunks = [config_paths[i::jobs] for i in range(jobs)]
     procs = []
@@ -1624,7 +1631,11 @@ def run_multi(campaign, config_paths, log_dir, dash=None, clean=False):
     cfgs_left = {}   # stardir -> configs of this batch still running
     for p in config_paths:
         cfgs_left[p.parent] = cfgs_left.get(p.parent, 0) + 1
-    poll = min(5.0, max(1.0, len(pending) / 2e5))
+    # A poll costs one stat() per pending config, so the 1 s floor is right
+    # for a campaign unit (thousands pending) and pure latency for a region
+    # batch that finishes in under a second.
+    poll = (min(5.0, max(1.0, len(pending) / 2e5)) if len(pending) >= 500
+            else 0.05)
     while True:
         alive = any(p.poll() is None for p, _ in procs)
         done = [c for c, m in pending.items() if m.exists()]
@@ -2904,6 +2915,66 @@ def _region_extract_cache(campaign, plan, work_root, dash):
     campaign["sed_dir"] = str(cache_dir)
 
 
+def _same_cell(x, y):
+    """Equality that treats NaN as equal to itself. Without it every NaN
+    parameter column would look changed and the whole table would be
+    rewritten, which is exactly the cost this path exists to avoid."""
+    if x is y:
+        return True
+    if isinstance(x, float) and isinstance(y, float):
+        return x == y or (math.isnan(x) and math.isnan(y))
+    return x == y
+
+
+def _patch_table(at, sel_idx, before, after):
+    """Write the refitted rows back into the Arrow table they came from.
+
+    The obvious implementation -- to_pylist(), edit, from_pylist() -- costs
+    ~3.6 s per part table (27k rows x 188 columns) whether the region touched
+    147 stars or 2, and dwarfs the fits themselves (13 ms each). Instead only
+    the selected rows are materialized, and only the columns that actually
+    changed are rebuilt; everything else is carried over as the Arrow arrays
+    already read from disk. Columns keep their original type where the new
+    values still fit, and new ones (regions, region_setups, cand_rg_*) are
+    appended null-filled outside the selection."""
+    import pyarrow as pa
+    changed = set()
+    for b, a in zip(before, after):
+        for k in set(b) | set(a):
+            if not _same_cell(b.get(k), a.get(k)):
+                changed.add(k)
+    if not changed:
+        return at
+    have = set(at.schema.names)
+    # New columns are appended in the order the refitted rows acquired them,
+    # which is the order the older dict-based path produced -- so tables
+    # written by either path share one column order.
+    fresh = []
+    for a in after:
+        for k in a:
+            if k in changed and k not in have and k not in fresh:
+                fresh.append(k)
+    out = at
+    for k in sorted(k for k in changed if k in have) + fresh:
+        if k in have:
+            vals = at.column(k).to_pylist()
+            typ = at.schema.field(k).type
+        else:
+            vals = [None] * at.num_rows
+            typ = None
+        for i, a in zip(sel_idx, after):
+            vals[i] = a.get(k)
+        try:
+            arr = pa.array(vals, type=typ) if typ is not None else pa.array(vals)
+        except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+            arr = pa.array(vals)   # a value outside the stored type: widen it
+        if k in have:
+            out = out.set_column(out.schema.get_field_index(k), k, arr)
+        else:
+            out = out.append_column(k, arr)
+    return out
+
+
 def _region_adopt(row, cands, modes, campaign, results):
     """Merge one star's region fits into its stored row: record every result,
     then adopt by the setups' modes -- 'always' replaces the stored solution
@@ -2996,6 +3067,7 @@ def _region_refit(campaign, spec, args, work_root, out_root, dash):
         _region_extract_cache(campaign, plan, work_root, dash)
     clean = not args.keep_work and (args.clean or campaign["clean"])
 
+    import pyarrow as pa
     import pyarrow.parquet as pq
     tot_fits = tot_adopt = tot_stars = 0
     for tbl in tables:
@@ -3007,7 +3079,13 @@ def _region_refit(campaign, spec, args, work_root, out_root, dash):
             if not args.in_place:
                 _link_through(tbl, outp)
             continue
-        rows = pq.read_table(tbl).to_pylist()
+        at = pq.read_table(tbl)
+        # only the selected stars become Python objects; the rest of the
+        # table stays in Arrow and is carried through untouched
+        all_uids = at.column("u_obj_id").to_pylist()
+        sel_idx = [i for i, u in enumerate(all_uids) if int(u) in hits]
+        rows = at.take(pa.array(sel_idx, pa.int64())).to_pylist()
+        before = [dict(r) for r in rows]
         pixdir = work_root / "regions" / tbl.stem
         dash.set_phase(f"{tbl.name}: preparing {len(hits)} star(s)", None,
                        count_stars=False, fits=False)
@@ -3059,14 +3137,10 @@ def _region_refit(campaign, spec, args, work_root, out_root, dash):
         tot_stars += len(per_star)
         # atomic: an interrupted pass never leaves a half-written table
         final = tbl if args.in_place else outp
-        tmp = final.parent / ("_tmp_" + final.stem)
-        write_table(rows, tmp, dash.log)
-        if not tmp.with_suffix(".parquet").exists():
-            # write_table fell back to CSV (no pyarrow); keep the pair
-            # consistent rather than replacing a parquet with nothing
-            os.replace(tmp.with_suffix(".csv"), final.with_suffix(".csv"))
-        else:
-            os.replace(tmp.with_suffix(".parquet"), final)
+        tmp = (final.parent / ("_tmp_" + final.stem)).with_suffix(".parquet")
+        pq.write_table(_patch_table(at, sel_idx, before, rows), tmp)
+        dash.log(f"wrote {tmp} ({at.num_rows} stars)")
+        os.replace(tmp, final)
         dash.log(f"{tbl.name}: {len(per_star)} star(s) refit, {n_adopt} "
                  f"adopted a region solution")
     dash.log(f"regions: {tot_stars} star(s), {tot_fits} fit(s), {tot_adopt} "
