@@ -26,6 +26,10 @@ struct FitResults {
   std::vector<std::string> tex;
   double chisqr_red = std::numeric_limits<double>::quiet_NaN();
   double norm_chi_red = 0.0;
+  // sum((p - mu)/sigma)^2 of the configured priors at the adopted solution
+  // (0 when no prior is configured). chisqr_red stays purely photometric, so
+  // that norm_chi_red keeps its meaning; this is reported alongside it.
+  double prior_chi2 = 0.0;
 };
 
 struct ParSet {
@@ -33,6 +37,25 @@ struct ParSet {
   dvec value;
   std::vector<int> freeze;
   dvec min, max;  // only used by par_full
+};
+
+// Gaussian prior on one fit parameter: the residual (p - value)/sigma is
+// appended to the vector mpfit minimizes, i.e. the statistic becomes
+// chi^2_phot + sum((p_i - mu_i)/sigma_i)^2. Used for external knowledge that
+// is a measurement with an uncertainty rather than a hard interval -- the
+// reddening from a 3D dust map, say, which a box constraint can only
+// represent as "anywhere in +-0.2 mag, all equally good".
+struct PriorSpec {
+  std::string name;
+  double value = 0.0;   // mu
+  double sigma = 0.0;   // <= 0 disables (the entry is ignored)
+};
+
+// A PriorSpec resolved against the fit function's parameter table.
+struct ResolvedPrior {
+  int index;
+  double mu;
+  double inv_sigma;
 };
 
 class Fitter {
@@ -63,6 +86,12 @@ class Fitter {
   void set_max_conf_restarts(int n) { max_conf_restarts_ = n; }
   // Conf-limit search tolerance (ISIS conf() tol, default 1e-3 = parity).
   void set_conf_tol(double t) { conf_tol_ = t; }
+  // Gaussian priors (resolved against the fit function's parameter names in
+  // run(); unknown names and sigma <= 0 are dropped with a warning). No
+  // priors = the statistic is unchanged, bit for bit.
+  void set_priors(const std::vector<PriorSpec>& p) { priors_ = p; }
+  // Prior penalty at the current parameter values.
+  double prior_chi2() const;
   // Error estimation: false = ISIS conf-limit search (parity), true =
   // mpfit covariance errors scaled to the requested delta-chi^2 level
   // (no re-fits at all; the dominant cost of a bulk fit disappears).
@@ -87,6 +116,10 @@ class Fitter {
   std::vector<int> mag_ind_;  // magnitude rows needed
   dvec data_, err_;           // observed magnitudes and total uncertainties
   double norm_chi_red_ = 0.0;
+  std::vector<PriorSpec> priors_;
+  // the priors that resolved, rebuilt at the start of each run(); empty for
+  // a run without priors, which is what keeps the statistic unchanged there.
+  std::vector<ResolvedPrior> rp_;
   int max_conf_restarts_ = 1000;
   double conf_tol_ = 1e-3;
   bool covar_errors_ = false;

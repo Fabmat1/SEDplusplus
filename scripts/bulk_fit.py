@@ -79,10 +79,24 @@ Tables written before the refit stage existed can be upgraded in place with
 rejoined from the survey tables), only flagged stars are refit, and each
 table is rewritten atomically with the best solution adopted.
 
+--regions is the same idea aimed by hand: a region file (scripts/regions.py)
+names parts of a diagram -- a polygon drawn with bulk_plot.py --draw-regions,
+a pandas query, or both -- and the extra fit setups the stars in each should
+be tried with. Only those stars are refit; every result is recorded in
+cand_rg_* columns, and the region's `adopt` mode decides whether the new
+solution replaces the stored one ("better": only if it wins on quality_key,
+"always": outright, "never": recorded only). The selected rows are pulled out
+of the SED tables through the extract cache, so a pass over a badly-fitted
+corner of a finished campaign costs minutes rather than a re-run. The updated
+tables go to a fresh out_root (--regions-out, default <out_root>_rg) with the
+untouched ones linked through; --in-place rewrites the campaign's own.
+
 Usage:
   python scripts/bulk_fit.py configs/campaign_example.json
   python scripts/bulk_fit.py campaign.json --pixels 300 301 --max-stars 50
   python scripts/bulk_fit.py campaign.json --refit-existing
+  python scripts/bulk_fit.py campaign.json --regions regions.json --dry-run
+  python scripts/bulk_fit.py campaign.json --regions regions.json
 """
 import argparse
 import importlib.util
@@ -141,6 +155,7 @@ def _ensure_interpreter():
 _ensure_interpreter()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import regions  # noqa: E402
 import sed_local  # noqa: E402
 from bulk_tui import Dashboard  # noqa: E402
 
@@ -170,6 +185,48 @@ DEFAULT_FIT = {
     "max_conf_restarts": 10,
 }
 
+# coverage rules ("coverage" campaign section; see coverage_par_overrides).
+# Which parameters a star's SED can actually support follows from how many
+# bands it has and how far they reach: metallicity and surface gravity live
+# in the blue (line blanketing, the Balmer jump), the reddening law's R(55)
+# only shows up over a long wavelength baseline AND only when there is
+# reddening to shape. Freeing a parameter the data cannot constrain does not
+# yield a measurement -- it widens every other error bar.
+# Measured on the qmost tables (78k stars, >=5 good bands): the median star
+# has 27 points, 81% have a band blueward of 4000 A, 99% reach past 1 um.
+COVERAGE_DEFAULTS = {
+    "enable": True,
+    # a "blue anchor" / "red anchor" is a fitted band below/above these
+    "blue_anchor": 4000.0,       # A -- Balmer jump + blanketing region
+    "red_anchor": 10000.0,       # A -- the Rayleigh-Jeans side
+    # per-parameter gates: a parameter listed here is freed only for stars
+    # meeting ALL of its conditions, and frozen at its configured value
+    # otherwise. Parameters absent from this map are left as the candidate
+    # configures them. Conditions (all optional):
+    #   min_points   flag-0 bands
+    #   blue/red     needs an anchor on that side
+    #   min_span     log10(lam_max/lam_min)
+    #   min_e4455    reddening prior [mag] (for R_55: no dust, no signal)
+    "free_if": {
+        # metallicity: blue blanketing, and enough points that z is not
+        # trading off against Teff and reddening
+        "z": {"min_points": 10, "blue": True},
+        # the reddening law: needs a long lever arm and actual reddening
+        "R_55": {"min_points": 12, "blue": True, "red": True,
+                 "min_span": 0.6, "min_e4455": 0.15},
+        # NB no entry for logg. Broadband colours do not constrain surface
+        # gravity for FGK stars at all: measured on a synthe run of hpx 7,
+        # freeing logg wherever coverage looked sufficient railed 55% of
+        # those stars at the grid's logg ceiling with zero-width confidence
+        # intervals (median fitted mass 19 Msun), and MS-first acceptance
+        # fell 4021 -> 2242 of 4202. The railing rate was flat in both band
+        # count and blue coverage, so no gate here can separate the stars
+        # that carry the information -- there aren't any. Gravity is a
+        # broadband observable only where the Balmer jump is deep, which is
+        # what the targeted 'ob_logg' refit pass is for (see REFIT_DEFAULTS).
+    },
+}
+
 # targeted second-chance refits ("refit" campaign section; see refit_reasons)
 REFIT_DEFAULTS = {
     "enable": True,
@@ -186,6 +243,11 @@ REFIT_DEFAULTS = {
     # as sed_outlier
     "outlier_frac": 0.25,
     "loose_outliers": 10,     # remove_outliers for the rf_loose refit
+    # trigger 'teff_wide': Teff confidence interval wider than
+    # teff_wide_rel * fitted Teff -- the signature of a fit trapped in a
+    # shallow secondary chi^2 minimum along the Teff/E degeneracy ridge
+    # (grid-node artifacts); well-constrained fits are at 0.05-0.15
+    "teff_wide_rel": 0.25,
     # rf_redder initial Teff: min(teff_gspphot, redder_factor * fitted Teff)
     "redder_factor": 0.7,
     # rf_binary initial Teffs: teff_gspphot +- binary_dt (K); HRD-gap stars
@@ -194,6 +256,12 @@ REFIT_DEFAULTS = {
     # the two candidates whose (first) grids form the two-component model;
     # default: the ms_first candidate (or the first candidate) twice
     "binary_grids": None,
+    # rf_binary itself. Off makes the e4455/outliers/gap triggers produce
+    # only their single-component refits -- for a campaign that searches for
+    # one specific kind of composite (the "composite" section), a generic
+    # two-of-the-same-grid binary is a competitor for 'best candidate' that
+    # the campaign never asked for.
+    "binary": True,
     # HRD region boundaries: the WD cooling track is the constant-radius
     # line L(R=wd_radius, Teff); 'sub_wd' = more than wd_margin_dex below
     # it, 'gap' = between wd_margin_dex above it and ms_margin_dex below
@@ -201,10 +269,51 @@ REFIT_DEFAULTS = {
     "wd_radius": 0.013,
     "wd_margin_dex": 0.4,
     "ms_margin_dex": 0.5,
+    # trigger 'cool_z': cool dwarfs (dK/dM), where metallicity reshapes the
+    # optical SED through molecular/atomic line blanketing far more than it
+    # does at higher Teff -- the base pass may have had to freeze z (no blue
+    # anchor, too few points), so give these stars a pass with z free.
+    # Off by default: enable it in the campaign's "refit" section.
+    "cool_z": False,
+    "cool_z_teff_max": 5300.0,      # K -- dK and later
+    "cool_z_logg_min": 4.0,         # dwarfs only (giants are a different
+                                    # z/logg degeneracy and need spectra)
+    # trigger 'ob_logg': hot stars, where the Balmer jump depth is a real
+    # gravity diagnostic (main-sequence B vs. blue horizontal branch vs.
+    # subdwarf), so a logg frozen at the ZAMS value biases Teff and radius
+    "ob_logg": False,
+    "ob_logg_teff_min": 10000.0,    # K -- late B and hotter
+}
+
+# composite stage ("composite" campaign section): stars the single-star model
+# fails to describe are refitted as a hot subdwarf plus a main-sequence
+# companion, one fit per companion seed. Unlike the generic rf_binary refit
+# (two copies of the same grid, initial Teffs derived from the star), this is
+# a targeted search for a specific kind of object, so both the hot component
+# and the companion seeds are prescribed by the campaign.
+COMPOSITE_DEFAULTS = {
+    "enable": False,
+    # 'the single-star model does not describe the star': excess noise above
+    # this, or a free grid parameter pinned at an edge of its grid
+    "norm_chi_red": 0.1,
+    "rail_tol": 1e-3,          # relative distance to a grid edge = railed
+    # also treat a single-star fit whose radius is implausible for the main
+    # sequence (the ms_first mass-radius check) as a failure. Off by
+    # default: it fires on a good-looking chi^2, and on weak parallaxes the
+    # radius is noisy -- but a composite hidden inside a normal-looking fit
+    # shows up exactly there, as a radius that is not a main sequence star's
+    "mr_implausible": False,
+    "ms_candidate": None,      # campaign candidate for the cool component
+    "sdb": None,               # {griddirectories, bpaths, par} of the hot one
+    "sdb_radius": 0.15,        # R_sun; sets the sur_ratio initial value
+    "companions": [],          # [{name, teff, logg, radius}]
 }
 
 # fixed refit candidate names (stable output columns)
 RF_REDDER, RF_LOOSE, RF_BINARY = "rf_redder", "rf_loose", "rf_binary"
+RF_COOL_Z, RF_OB_LOGG = "rf_coolz", "rf_oblogg"
+CP_PREFIX = "cp_"            # composite candidates: cp_<companion name>
+CP_REASON = "composite"
 
 
 def load_campaign(path):
@@ -227,20 +336,76 @@ def load_campaign(path):
     if c["prep_jobs"] in (None, "auto"):
         c["prep_jobs"] = min(8, c["jobs"])
     c["prep_jobs"] = int(c["prep_jobs"])
+    # work units prepared ahead of the one being fitted. 1 is enough when
+    # preparing a unit costs about as much as fitting it; a read-bound
+    # campaign (a numeric pre-selection over a huge table) wants 2, so the
+    # prep pool never sits idle waiting for the fits to hand back the queue
+    # slot -- the disk is the scarce resource there, and it must not idle.
+    c.setdefault("prefetch", 2 if (c.get("selection") or {}).get("filters")
+                 else 1)
+    c["prefetch"] = max(1, int(c["prefetch"]))
     c.setdefault("premag", True)  # build/refresh mag grids before fitting
     c.setdefault("clean", True)   # delete per-star workdirs after collection
     c.setdefault("distance", "parallax")     # parallax | bj_geo | bj_pgeo
     c.setdefault("reddening", "sfd")     # sfd | none | table | <E(B-V)>
     c.setdefault("keep_blends", False)
+    # store EVERY candidate's full fitted parameters in the output table
+    # (cand_<name>_p_* columns), not only its chi2 quality -- for small
+    # comparison campaigns where the per-candidate solutions matter, not
+    # just the winner (at 100M-star scale this would bloat the tables)
+    c.setdefault("store_all_candidates", False)
+    # extract cache: for an id-selected campaign, pull the selected stars'
+    # SED rows out of the (huge, million-row-group) source shards ONCE into a
+    # compact sed_xgaia-shaped directory, then fit from there. The source
+    # shards decode ~a whole 1M-row group per scattered id, so the first read
+    # is I/O-bound; the cache makes every re-fit (wider grid, param tweaks)
+    # near-instant. Path is a directory; True picks <work_root>/sed_cache.
+    # Only the id-selection paths use it; pixel campaigns ignore it.
+    c.setdefault("extract_cache", False)
     # stars with fewer good photometry points are skipped outright: the SED
     # is unconstrained and outlier removal can leave fewer points than free
     # parameters
     c.setdefault("min_points", 5)
     c.setdefault("selection", {})
+    # numeric pre-selection evaluated on the SED table itself, before any
+    # row is turned into Python (see sed_local.select_mask): distance,
+    # parallax quality, colour, ruwe. Empty = every row of every pixel, the
+    # behaviour of every campaign written before this existed.
+    c["selection"].setdefault("filters", {})
     # optional local refdata / catalogue paths (fully offline operation):
     c.setdefault("catalogs", None)          # catalogs_use.txt
     c.setdefault("gaia_store", None)        # big_surveys/store/gaia_edr3
     c.setdefault("reddening_tables", None)  # precomputed reddening shards
+    # bound E(44-55) to the 3D-dust map value +- e_bound mag (par_full
+    # min/max; 0/None disables). Stars without a map value fit unconstrained.
+    c.setdefault("e_bound", 0.2)
+    # Gaussian prior on E(44-55) instead of the e_bound box: the dust map
+    # is a measurement with an uncertainty, and a box says only "anywhere in
+    # this interval is equally good". Off by default (no "priors" block in
+    # the config = the plain chi^2 statistic, bit for bit).
+    #   sigma_floor  smallest sigma to use (mag) -- the map interval is
+    #                formal and often absurdly narrow for a nearby star
+    #   sigma_scale  multiplies the map's half-interval before the floor
+    #   sigma        fixed sigma, used where the tables carry no interval
+    #                (and everywhere when the interval is not wanted)
+    rp = c.setdefault("reddening_prior", {})
+    rp.setdefault("enable", False)
+    rp.setdefault("sigma_floor", 0.03)
+    rp.setdefault("sigma_scale", 1.0)
+    rp.setdefault("sigma", None)
+    if rp["enable"] and c["reddening"] not in ("table",):
+        sys.exit("campaign config: reddening_prior needs reddening 'table' "
+                 "(the prior's mean is the map value)")
+    # R(55), the reddening law's A(55)/E(44-55): the reddening tables carry
+    # a per-sightline value (2.8 over most of the sky, well away from
+    # sedfit's built-in 3.02).
+    #   "free"   initial value from the table, fitted where the star's
+    #            photometry can constrain it (coverage.free_if.R_55)
+    #   "table"  initial value from the table, always frozen
+    #   "ignore" leave R_55 entirely to the candidates (pre-R55 behaviour)
+    c.setdefault("r55", "free")
+    if c["r55"] not in ("free", "table", "ignore"):
+        sys.exit("campaign config: 'r55' must be free | table | ignore")
     # reddening "table" without 'reddening_tables' is allowed when the SED
     # table itself carries the merged E4455_bj/E4455_los columns (sed_qmost);
     # sed_local errors out per pixel if neither source is available.
@@ -264,10 +429,24 @@ def load_campaign(path):
         ms.setdefault("mr_max_rel_err", 1.0)
         ms.setdefault("logg_range", [3.4, 5.6])  # fallback when R/M are NaN
     c["fit"] = {**DEFAULT_FIT, **c.get("fit", {})}
+    # coverage rules ("coverage": false disables them entirely)
+    cov_cfg = c.get("coverage")
+    cov = {**COVERAGE_DEFAULTS, **(cov_cfg if isinstance(cov_cfg, dict)
+                                   else {})}
+    if cov_cfg is False:
+        cov["enable"] = False
+    # per-parameter gates are merged key-wise: a campaign that tunes one
+    # parameter's gate keeps the defaults for the others
+    cov["free_if"] = {**COVERAGE_DEFAULTS["free_if"],
+                      **((cov_cfg or {}).get("free_if", {})
+                         if isinstance(cov_cfg, dict) else {})}
+    c["coverage"] = cov
     # targeted refit stage ("refit": false disables it entirely)
-    if any(n.startswith("rf_") for n in names):
+    if any(n.startswith(("rf_", CP_PREFIX, regions.RG_PREFIX))
+           for n in names):
         sys.exit("campaign config: candidate names must not start with "
-                 "'rf_' (reserved for the refit stage)")
+                 "'rf_', 'cp_' or 'rg_' (reserved for the refit, composite "
+                 "and region stages)")
     rf_cfg = c.get("refit")
     rf = {**REFIT_DEFAULTS, **(rf_cfg if isinstance(rf_cfg, dict) else {})}
     if rf_cfg is False:
@@ -280,6 +459,33 @@ def load_campaign(path):
         sys.exit("campaign config: refit.binary_grids must name two "
                  "candidates (their first grids become the two components)")
     c["refit"] = rf
+    # composite (hot subdwarf + main sequence) stage
+    cp_cfg = c.get("composite")
+    cp = {**COMPOSITE_DEFAULTS, **(cp_cfg if isinstance(cp_cfg, dict) else {})}
+    if cp_cfg is False:
+        cp["enable"] = False
+    if cp["enable"]:
+        if cp["ms_candidate"] not in names:
+            sys.exit("campaign config: composite.ms_candidate must name a "
+                     "candidate (it supplies the companion's grid and its "
+                     "frozen parameters)")
+        if not (cp["sdb"] or {}).get("griddirectories"):
+            sys.exit("campaign config: composite.sdb needs griddirectories "
+                     "(the hot component's model grid)")
+        if not cp["companions"]:
+            sys.exit("campaign config: composite.companions is empty -- "
+                     "nothing to fit")
+        seen = set()
+        for comp in cp["companions"]:
+            for key in ("name", "teff"):
+                if comp.get(key) is None:
+                    sys.exit(f"campaign config: composite.companions needs "
+                             f"'{key}' in every entry")
+            if comp["name"] in seen:
+                sys.exit("campaign config: duplicate composite companion "
+                         f"name '{comp['name']}'")
+            seen.add(comp["name"])
+    c["composite"] = cp
     return c
 
 
@@ -351,14 +557,20 @@ def ms_accept(res, ms):
 
 
 _grid_trange_cache = {}
+_grid_axes_cache = {}
+
+# grid.fits column -> the model parameter suffix it bounds
+_GRID_AXIS_COLS = {"teff": "t", "logg": "g", "xi": "x", "z": "z", "HE": "HHE"}
 
 
-def grid_ranges(campaign, cand):
-    """(teff_min, teff_max, logg_min, logg_max) of the candidate's first
-    model grid (grid.fits), for clamping per-star initial values."""
+def grid_axes(campaign, cand):
+    """{parameter suffix: (min, max)} over the candidate's first model grid,
+    for clamping per-star initial values onto axes the grid actually has.
+    A single-node axis comes back as (v, v) -- sedfit freezes those, so
+    callers deciding what to free must check min < max."""
     key = cand["name"]
-    if key in _grid_trange_cache:
-        return _grid_trange_cache[key]
+    if key in _grid_axes_cache:
+        return _grid_axes_cache[key]
     gdir = cand["griddirectories"][0]
     for bp in cand.get("bpaths", ["./"]):
         p = Path(bp) / gdir / "grid.fits"
@@ -369,20 +581,81 @@ def grid_ranges(campaign, cand):
                  f"bpaths")
     from astropy.io import fits as pf
     import numpy as np
+    axes = {}
     with pf.open(p) as h:
         d = h[1].data
-        t = np.unique(np.concatenate([np.atleast_1d(x) for x in d["t"]]))
-        g = np.unique(np.concatenate([np.atleast_1d(x) for x in d["g"]]))
-    r = (float(t.min()), float(t.max()), float(g.min()), float(g.max()))
+        for par, col in _GRID_AXIS_COLS.items():
+            if col not in d.names:
+                continue
+            v = np.unique(np.concatenate([np.atleast_1d(x) for x in d[col]]))
+            if v.size:
+                axes[par] = (float(v.min()), float(v.max()))
+    _grid_axes_cache[key] = axes
+    return axes
+
+
+def grid_ranges(campaign, cand):
+    """(teff_min, teff_max, logg_min, logg_max) of the candidate's first
+    model grid (grid.fits), for clamping per-star initial values."""
+    key = cand["name"]
+    if key in _grid_trange_cache:
+        return _grid_trange_cache[key]
+    axes = grid_axes(campaign, cand)
+    t = axes.get("teff", (NAN, NAN))
+    g = axes.get("logg", (NAN, NAN))
+    r = (t[0], t[1], g[0], g[1])
     _grid_trange_cache[key] = r
     return r
 
 
+def _par_suffix(name):
+    """'c*_logg' / 'c1_logg' -> 'logg'; other names unchanged."""
+    pre, sep, rest = name.partition("_")
+    return rest if sep and (pre == "c*" or (pre[:1] == "c"
+                                            and pre[1:].isdigit())) else name
+
+
+def resolve_auto_freeze(campaign, cand, meta):
+    """Per-star copy of the candidate whose `par` freeze flags of "auto" are
+    resolved to 0/1 by the coverage rules: "auto" means "free this parameter
+    where the star's photometry can constrain it, otherwise freeze it at the
+    configured value". A parameter whose grid axis has a single node is
+    always frozen (sedfit would freeze it anyway).
+
+    Returns the candidate unchanged when it uses no "auto" flags, so the
+    existing campaigns' behaviour is bit-for-bit untouched."""
+    par = cand.get("par") or {}
+    if not any(f == "auto" for f in par.get("freeze", [])):
+        return cand
+    axes = grid_axes(campaign, cand)
+    out = dict(cand)
+    par = {k: list(v) for k, v in par.items()}
+    for i, (name, freeze) in enumerate(zip(par["name"], par["freeze"])):
+        if freeze != "auto":
+            continue
+        sfx = _par_suffix(name)
+        lo, hi = axes.get(sfx, (NAN, NAN))
+        degenerate = math.isfinite(lo) and math.isfinite(hi) and lo >= hi
+        par["freeze"][i] = 0 if (not degenerate
+                                 and coverage_free(campaign, sfx, meta)) else 1
+        # a coverage-controlled metallicity starts from the Gaia GSP-Phot
+        # prior (clamped onto the grid) whether or not it ends up free: a
+        # frozen z is an assumption, and the measured one beats z = 0
+        if sfx == "z":
+            mh = _num(meta.get("mh_gspphot"))
+            if math.isfinite(mh) and math.isfinite(lo):
+                par["value"][i] = round(min(max(mh, lo), hi), 3)
+    out["par"] = par
+    return out
+
+
 def ms_candidate_for_star(campaign, cand, meta):
     """Per-star copy of the MS candidate with Teff/logg initial values from
-    Gaia GSP-Phot (clamped into the grid) and a ZAMS logg estimate.
-    Parameters frozen in the campaign keep their configured value (e.g. a
-    campaign that freezes c*_logg is not overridden by the ZAMS estimate)."""
+    Gaia GSP-Phot (clamped into the grid) and a ZAMS logg estimate, on top of
+    the coverage-resolved freeze flags. Parameters frozen in the campaign
+    keep their configured value (e.g. a campaign that freezes c*_logg is not
+    overridden by the ZAMS estimate)."""
+    cand = resolve_auto_freeze(campaign, cand, meta)
     tmin, tmax, gmin, gmax = grid_ranges(campaign, cand)
     teff = meta.get("teff_gspphot")
     if teff is None or not math.isfinite(teff):
@@ -423,6 +696,127 @@ def _result_exists(base):
             or base.with_suffix(".csv").exists())
 
 
+def _selection_ids(sel):
+    """The explicit star selection: 'ids' (inline list) + 'ids_file' (one
+    integer per whitespace-separated token; # comments allowed)."""
+    ids = [int(u) for u in (sel.get("ids") or [])]
+    f = sel.get("ids_file")
+    if f:
+        for line in Path(f).read_text().splitlines():
+            ids += [int(tok) for tok in line.split("#")[0].split()]
+    return ids
+
+
+def _gaia_pixel(uid):
+    """Norder=4 nested HEALPix pixel encoded in a Gaia source_id (the SED
+    tables' u_obj_id): source_id = hpx12 * 2^35 + ..., order 12 -> 4 is a
+    >> 2*(12-4) on top. Matches the sed_xgaia sharding for 99.998% of rows
+    (the handful sharded by a neighbouring pixel are reported as missing by
+    the per-unit log and can be mopped up with a plain 'ids' selection)."""
+    return int(uid) >> 51
+
+
+def _extract_one_shard(src_sed, cache_dir, pix, uids):
+    """Copy the requested u_obj_ids of ONE source pixel shard into a compact
+    cache shard (same hpx_NNNNNNN.parquet layout, small row groups + page
+    index so a later by-id read decodes almost nothing). Returns (pix,
+    n_written, n_missing). Runs in the extract pool."""
+    import pyarrow.parquet as pq
+    src = Path(src_sed) / f"hpx_{pix:07d}.parquet"
+    dst = Path(cache_dir) / f"hpx_{pix:07d}.parquet"
+    if not src.exists():
+        return pix, 0, len(uids)
+    t = sed_local.shard_table_by_ids(src, uids)
+    if t is None:
+        return pix, 0, len(uids)
+    n = t.num_rows
+    # 8k-row groups + a page index: the cache shards are tiny, but this keeps
+    # a by-id read on them from ever decoding more than a page
+    pq.write_table(t, dst, row_group_size=8192, write_page_index=True,
+                   compression="zstd")
+    return pix, n, len(uids) - n
+
+
+def _cached_ids(path):
+    """The u_obj_ids an existing cache shard holds, or None when it cannot be
+    read. One small column of a small file -- cheap enough to check on every
+    shard before deciding to reuse it."""
+    import pyarrow.parquet as pq
+    try:
+        return set(pq.read_table(path, columns=["u_obj_id"])["u_obj_id"]
+                   .to_pylist())
+    except Exception:
+        return None
+
+
+def build_extract_cache(campaign, sel, cache_dir, log):
+    """Populate a compact sed_xgaia-shaped cache with just this campaign's
+    id-selected stars, reading each source shard once (in parallel). Returns
+    the number of pixels cached. The caller repoints campaign['sed_dir'] at
+    cache_dir afterwards, so the whole fit path (pixel_rows_by_ids) runs
+    unchanged against the cache.
+
+    A shard already in the cache is reused only when it holds every id this
+    selection wants from that pixel; otherwise it is rebuilt for the union of
+    the two id sets. Presence alone is not enough -- a cache directory shared
+    between runs (successive region passes, say) would otherwise silently
+    hide every star the first selection did not ask for."""
+    ids = _selection_ids(sel)
+    if not ids:
+        return 0
+    by_pix = {}
+    for u in ids:
+        by_pix.setdefault(_gaia_pixel(u), []).append(u)
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    src_sed = campaign["sed_dir"]
+    todo, n_topup = [], 0
+    for p, uids in sorted(by_pix.items()):
+        dst = cache_dir / f"hpx_{p:07d}.parquet"
+        if not dst.exists():
+            todo.append((p, uids))
+            continue
+        have = _cached_ids(dst)
+        if have is None:
+            todo.append((p, uids))
+        elif not set(uids) <= have:
+            todo.append((p, sorted(set(uids) | have)))
+            n_topup += 1
+    if not todo:
+        log(f"extract cache: {len(by_pix)} pixel shard(s) already present in "
+            f"{cache_dir} -- reusing")
+        return len(by_pix)
+    log(f"extract cache: reading {len(todo)} source shard(s) once into "
+        f"{cache_dir} (one-time; re-fits then read only the cache)"
+        + (f"; {n_topup} of them extended for ids the cache did not have"
+           if n_topup else ""))
+    t0 = time.time()
+    n_rows = n_miss = 0
+    workers = max(1, min(campaign["prep_jobs"], len(todo)))
+    if workers > 1:
+        with ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=multiprocessing.get_context("spawn")) as pool:
+            futs = [pool.submit(_extract_one_shard, src_sed, str(cache_dir),
+                                p, uids) for p, uids in todo]
+            for i, f in enumerate(futs, 1):
+                _, nw, nm = f.result()
+                n_rows += nw
+                n_miss += nm
+                if i % 50 == 0 or i == len(futs):
+                    log(f"extract cache: {i}/{len(todo)} shards, "
+                        f"{n_rows} stars cached")
+    else:
+        for p, uids in todo:
+            _, nw, nm = _extract_one_shard(src_sed, str(cache_dir), p, uids)
+            n_rows += nw
+            n_miss += nm
+    log(f"extract cache: {n_rows} stars into {len(by_pix)} shard(s) in "
+        f"{time.time() - t0:.1f}s"
+        + (f" ({n_miss} ids not in source shards)" if n_miss else ""))
+    return len(by_pix)
+
+
 def plan_batches(campaign, args, out_root, dash):
     """The campaign's pending work units as (selection, [(pixel, out_base)],
     star estimate): one unit per HEALPix pixel (or a single by-id unit),
@@ -433,18 +827,93 @@ def plan_batches(campaign, args, out_root, dash):
     if args.pixels:
         sel["pixels"] = args.pixels
         sel.pop("ids", None)
+        sel.pop("ids_file", None)
     if args.max_stars:
         sel["max_stars"] = args.max_stars
     sed = campaign["sed_dir"]
-    if sel.get("ids"):
+    # explicit star lists ('ids_file', or 'ids' + 'group_ids_by_pixel'):
+    # the ids are grouped by their HEALPix pixel (encoded in the Gaia
+    # source_id) and processed as units of pixels_per_unit pixels, each
+    # pixel read with a parquet pushdown filter -- the only way a large
+    # id list is feasible on tables without a usable by-id index
+    # (sed_xgaia's _index.parquet has 1.8G rows; per-id scans don't scale)
+    ids = _selection_ids(sel)
+    if ids and sel.get("group_ids_by_pixel", bool(sel.get("ids_file"))):
+        by_pix = {}
+        for u in ids:
+            by_pix.setdefault(_gaia_pixel(u), []).append(u)
+        per_unit = int(sel.get("pixels_per_unit", 64))
+        pixlist = sorted(by_pix)
+        pending, n_done, est = [], 0, 0
+        for i in range(0, len(pixlist), per_unit):
+            chunk = [(p, by_pix[p]) for p in pixlist[i:i + per_unit]]
+            base = out_root / f"part_{i // per_unit:04d}"
+            if _result_exists(base) and not args.overwrite:
+                n_done += 1
+            else:
+                pending.append((("part", i // per_unit, chunk), base))
+                est += sum(len(uids) for _, uids in chunk)
+        if n_done:
+            dash.log(f"resume: {n_done} id unit(s) already have results -- "
+                     f"skipped (--overwrite refits)")
+        if sel.get("max_stars"):
+            est = min(est, sel["max_stars"])
+        dash.log(f"id selection: {len(ids)} stars over {len(pixlist)} "
+                 f"pixels, {len(pending)} pending unit(s) of <= {per_unit} "
+                 f"pixels")
+        return sel, pending, est
+    if ids:
+        sel["ids"] = ids       # ids_file merged in for the by-id loader
         base = out_root / "byid"
         if _result_exists(base) and not args.overwrite:
             dash.log("resume: the by-id results exist -- nothing to do "
                      "(--overwrite refits)")
             return sel, [], 0
-        est = len(sel["ids"])
+        est = len(ids)
         return sel, [(None, base)], min(est, sel.get("max_stars") or est)
     pixels = sel.get("pixels") or sed_local.list_pixels(sed)
+    filters = sel.get("filters") or {}
+    if filters:
+        missing = sed_local.missing_select_cols(sed, filters)
+        if missing:
+            sys.exit(f"campaign config: selection.filters needs columns the "
+                     f"SED table does not have: {', '.join(missing)}")
+        dash.log("selection filters: "
+                 + ", ".join(f"{k}={v}" for k, v in sorted(filters.items())))
+    # A pre-selection that keeps a fraction of a percent of the sky makes
+    # one pixel far too small a work unit -- every unit reloads the model
+    # grids in every sedfit process. Whole pixels are therefore grouped, the
+    # group read in parallel by the prep pool and fitted as one batch.
+    #
+    # The grouping is by BYTES, not by pixel count: shard sizes span 8 MB to
+    # 2.2 GB (HEALPix-consecutive pixels clump by sky density), so equal-count
+    # groups differ by two orders of magnitude in read time -- the pipeline
+    # then alternates between units that finish instantly and units that read
+    # for minutes with no fits left to overlap them. Equal-bytes groups make
+    # every unit cost about the same, which is what keeps the fit processes
+    # fed continuously.
+    per_unit = int(sel.get("pixels_per_unit", 64 if filters else 1))
+    if filters and per_unit > 1:
+        budget = int(sel.get("bytes_per_unit", 2 << 30))
+        pending, n_done, npix_left = [], 0, 0
+        for n, chunk in enumerate(_pack_pixels(sed, pixels, budget, per_unit)):
+            base = out_root / f"part_{n:04d}"
+            if _result_exists(base) and not args.overwrite:
+                n_done += 1
+            else:
+                pending.append((("pix", n, chunk), base))
+                npix_left += len(chunk)
+        if n_done:
+            dash.log(f"resume: {n_done} pixel group(s) already have results "
+                     f"-- skipped (--overwrite refits)")
+        est = _selected_estimate(sed, pixels, filters, npix_left, dash)
+        if sel.get("max_stars"):
+            est = min(est, sel["max_stars"])
+        dash.log(f"{len(pixels)} pixel(s) packed into {len(pending) + n_done} "
+                 f"group(s) of <= {budget >> 30} GiB / {per_unit} pixels, "
+                 f"{len(pending)} pending")
+        return sel, pending, est
+
     pending, n_done = [], 0
     for pix in pixels:
         base = out_root / f"hpx_{pix:07d}"
@@ -461,6 +930,72 @@ def plan_batches(campaign, args, out_root, dash):
     return sel, pending, est
 
 
+def _pack_pixels(sed, pixels, budget, max_pixels):
+    """Group consecutive pixels into work units of roughly `budget` bytes
+    (at most `max_pixels` each). A pixel bigger than the budget becomes its
+    own unit -- the prep pool splits those internally by row group. Purely a
+    function of the pixel list and the on-disk sizes, so the grouping (and
+    with it the part_NNNN numbering resume depends on) is reproducible."""
+    unit, used = [], 0
+    for pix in pixels:
+        try:
+            size = (Path(sed) / f"hpx_{pix:07d}.parquet").stat().st_size
+        except OSError:
+            size = 0
+        if unit and (used + size > budget or len(unit) >= max_pixels):
+            yield unit
+            unit, used = [], 0
+        unit.append(pix)
+        used += size
+    if unit:
+        yield unit
+
+
+def _selected_estimate(sed, pixels, filters, npix_pending, dash, n_probe=3):
+    """Rough star count behind a numeric pre-selection, for the dashboard's
+    progress bar only: the pre-selection is applied to a few sample pixels
+    (reading just the filter columns) and the surviving fraction scaled to
+    the pending pixels. Sampling is spread over the pixel list because the
+    selectivity varies enormously with Galactic latitude."""
+    import pyarrow.parquet as pq
+    probe = pixels[::max(1, len(pixels) // max(n_probe, 1))][:n_probe] \
+        or pixels[:1]
+    n_rows = n_sel = 0
+    for pix in probe:
+        try:
+            f = Path(sed) / f"hpx_{pix:07d}.parquet"
+            cols = [c for c in sed_local.SELECT_COLS
+                    if c in pq.read_schema(f).names]
+            t = pq.read_table(f, columns=cols)
+        except Exception:
+            continue
+        n_rows += t.num_rows
+        n_sel += int(sed_local.select_mask(t, filters).sum())
+    if not n_rows:
+        return 0
+    per_pixel = (n_sel / len(probe))
+    est = int(per_pixel * npix_pending)
+    dash.log(f"pre-selection keeps {n_sel}/{n_rows} stars in {len(probe)} "
+             f"sample pixel(s) ({100.0 * n_sel / n_rows:.2f}%) -- estimating "
+             f"~{est} stars over {npix_pending} pending pixel(s)")
+    return est
+
+
+def _unit_names(pix):
+    """(human label, dir/file stem) of one work unit. `pix` is an int
+    HEALPix pixel, None (the legacy by-id selection), a
+    ("part", part_no, [(pixel, [ids])]) tuple (pixel-grouped id lists) or a
+    ("pix", part_no, [pixel]) tuple (a group of whole pixels, used when a
+    numeric pre-selection keeps only a small fraction of each)."""
+    if pix is None:
+        return "by-id selection", "byid"
+    if isinstance(pix, tuple) and pix[0] == "pix":
+        return (f"pixels {pix[2][0]}-{pix[2][-1]}", f"part_{pix[1]:04d}")
+    if isinstance(pix, tuple):
+        return f"id part {pix[1]}", f"part_{pix[1]:04d}"
+    return f"pixel {pix}", f"hpx_{pix:07d}"
+
+
 def _prep_rows(campaign, rows, pixdir):
     """Prepare joined rows into per-star dirs, pre-writing EVERY candidate's
     config alongside (configs only depend on the meta; writing them here --
@@ -475,7 +1010,8 @@ def _prep_rows(campaign, rows, pixdir):
         stardir = pixdir / str(int(row["u_obj_id"]))
         meta = sed_local.prepare_star(
             row, stardir, campaign["distance"], campaign["reddening"],
-            campaign["keep_blends"], campaign["min_points"])
+            campaign["keep_blends"], campaign["min_points"],
+            refdata=campaign["refdata"])
         if meta is None:
             n_skip += 1
             continue
@@ -484,10 +1020,72 @@ def _prep_rows(campaign, rows, pixdir):
         for cand in campaign["candidates"]:
             if ms and cand["name"] == ms["candidate"]:
                 cand = ms_candidate_for_star(campaign, cand, meta)
+            else:
+                cand = resolve_auto_freeze(campaign, cand, meta)
             percand[cand["name"]] = write_config(campaign, cand, stardir,
                                                  meta)
         cfgs[stardir] = percand
     return stars, cfgs, n_skip
+
+
+def _prep_ids_chunk(campaign, sel, pix, uids, pixdir):
+    """Prep-pool worker for the grouped-id units: the requested u_obj_ids of
+    ONE pixel file -> filtered (pushdown), joined and prepared per-star dirs.
+    Returns (stars, cfgs, n_selected, n_skipped, missing ids)."""
+    if campaign["catalogs"] and sed_local._catalogs is None:
+        sed_local.load_catalogs(campaign["catalogs"])
+    rows = sed_local.pixel_rows_by_ids(campaign["sed_dir"], pix, uids)
+    missing = sorted(set(int(u) for u in uids)
+                     - {int(r["u_obj_id"]) for r in rows})
+    rows = [r for r in rows if _passes(sel, r)]
+    if campaign["gaia_store"]:
+        sed_local.attach_gaia(rows, campaign["gaia_store"], pix)
+    if campaign["reddening"] == "table":
+        sed_local.attach_reddening_table(
+            rows, campaign["reddening_tables"], pix)
+    stars, cfgs, n_skip = _prep_rows(campaign, rows, Path(pixdir))
+    return stars, cfgs, len(rows), n_skip, missing
+
+
+def _split_row_groups(campaign, pix, target_bytes=192 << 20):
+    """[(rg_lo, rg_hi)] splitting one oversized pixel file into chunks of
+    roughly `target_bytes`, or None when the file is small enough to be one
+    task. Row groups are the smallest unit a parquet reader can start at, so
+    a shard with a single row group cannot be split at all."""
+    try:
+        size = (Path(campaign["sed_dir"]) /
+                f"hpx_{pix:07d}.parquet").stat().st_size
+    except OSError:
+        return None
+    if size <= target_bytes:
+        return None
+    n_rg = sed_local.pixel_row_groups(campaign["sed_dir"], pix)
+    nchunk = min(n_rg, max(2, (size + target_bytes - 1) // target_bytes))
+    if nchunk < 2:
+        return None
+    step = (n_rg + nchunk - 1) // nchunk
+    return [(lo, min(lo + step, n_rg)) for lo in range(0, n_rg, step)]
+
+
+def _prep_pixel_chunk(campaign, sel, pix, pixdir, rg_lo=None, rg_hi=None):
+    """Prep-pool worker for the grouped-pixel units: one pixel file (or a
+    range of its row groups), read through the numeric pre-selection
+    (sed_local.pixel_rows_selected -- only the surviving rows ever become
+    Python objects), joined and prepared.
+    Returns (stars, cfgs, n_selected, n_skipped)."""
+    if campaign["catalogs"] and sed_local._catalogs is None:
+        sed_local.load_catalogs(campaign["catalogs"])
+    rows = [r for r in sed_local.pixel_rows_selected(campaign["sed_dir"], pix,
+                                                     sel["filters"],
+                                                     rg_lo, rg_hi)
+            if _passes(sel, r)]
+    if campaign["gaia_store"]:
+        sed_local.attach_gaia(rows, campaign["gaia_store"], pix)
+    if campaign["reddening"] == "table":
+        sed_local.attach_reddening_table(
+            rows, campaign["reddening_tables"], pix)
+    stars, cfgs, n_skip = _prep_rows(campaign, rows, Path(pixdir))
+    return stars, cfgs, len(rows), n_skip
 
 
 def _prep_chunk(campaign, sel, pix, lo, hi, pixdir):
@@ -517,8 +1115,86 @@ def load_batch(campaign, sel, work_root, pix, limit, log, pool=None):
     star budget is order-dependent)."""
     sed = campaign["sed_dir"]
     t0 = time.time()
-    label = f"pixel {pix}" if pix is not None else "by-id selection"
-    pixdir = work_root / (f"hpx_{pix:07d}" if pix is not None else "byid")
+    label, name = _unit_names(pix)
+    pixdir = work_root / name
+    if isinstance(pix, tuple) and pix[0] == "pix":
+        # a group of whole pixels under a numeric pre-selection: one
+        # filtered read per pixel file, fanned out over the prep pool (the
+        # read is ~1-2 s per shard and is what this phase costs)
+        stars, cfgs, n_sel, n_skip = [], {}, 0, 0
+
+        def _consume_pix(res):
+            nonlocal n_sel, n_skip
+            st, cf, ns, nk = res
+            stars.extend(st)
+            cfgs.update(cf)
+            n_sel += ns
+            n_skip += nk
+
+        if pool is not None and limit is None:
+            # One task per pixel, except that a shard much bigger than the
+            # median is split over several tasks by row group: the dense
+            # plane pixels are up to 2 GB, and reading one of those in a
+            # single worker leaves the other workers -- and every sedfit
+            # process behind them -- with nothing to do.
+            tasks = []
+            for p in pix[2]:
+                nrg = _split_row_groups(campaign, p)
+                if nrg is None:
+                    tasks.append((p, None, None))
+                else:
+                    tasks += [(p, lo, hi) for lo, hi in nrg]
+            futs = [pool.submit(_prep_pixel_chunk, campaign, sel, p,
+                                str(pixdir), lo, hi) for p, lo, hi in tasks]
+            for f in futs:
+                _consume_pix(f.result())
+        else:
+            for p in pix[2]:
+                if limit is not None and n_sel >= limit:
+                    break
+                _consume_pix(_prep_pixel_chunk(campaign, sel, p, str(pixdir)))
+                if limit is not None and len(stars) > limit:
+                    del stars[limit:]
+        log(f"{label}: {n_sel} of {len(pix[2])} pixel(s) selected, prepared "
+            f"{len(stars)} stars ({n_skip} skipped: fewer than "
+            f"{campaign['min_points']} usable points) in "
+            f"{time.time() - t0:.1f}s")
+        return stars, cfgs, n_sel, n_skip
+    if isinstance(pix, tuple):      # ("part", n, [(pixel, [ids])])
+        # one pushdown-filtered read per pixel file; each takes seconds
+        # (row-group skipping over ~1-3M-row files), so the per-pixel work
+        # is fanned out over the prep pool. Under a max_stars budget the
+        # pixels run serially instead (the budget is order-dependent).
+        n_want = sum(len(uids) for _, uids in pix[2])
+        stars, cfgs, n_sel, n_skip = [], {}, 0, 0
+
+        def _consume(res):
+            nonlocal n_sel, n_skip
+            s, m, ns, nk, missing = res
+            stars.extend(s)
+            cfgs.update(m)
+            n_sel += ns
+            n_skip += nk
+            for uid in missing:
+                log(f"WARNING: u_obj_id {uid} not in {sed}")
+        if pool is not None and limit is None:
+            futs = [pool.submit(_prep_ids_chunk, campaign, sel, p, uids,
+                                str(pixdir))
+                    for p, uids in pix[2]]
+            for f in futs:
+                _consume(f.result())
+        else:
+            for p, uids in pix[2]:
+                if limit is not None and n_sel >= limit:
+                    break
+                if limit is not None:
+                    uids = uids[:limit - n_sel]
+                _consume(_prep_ids_chunk(campaign, sel, p, uids,
+                                         str(pixdir)))
+        log(f"{label}: prepared {len(stars)}/{n_want} stars ({n_skip} "
+            f"skipped: fewer than {campaign['min_points']} usable points) "
+            f"in {time.time() - t0:.1f}s")
+        return stars, cfgs, n_sel, n_skip
     if pix is not None and pool is not None and limit is None:
         nrows = sed_local.pixel_nrows(sed, pix)
         nchunks = max(1, min(campaign["prep_jobs"],
@@ -632,16 +1308,28 @@ def gaiaxp_boxes():
                    if system == "GaiaXP"})
 
 
-def ensure_mag_grids(campaign, dash):
+def ensure_mag_grids(campaign, dash, extra=None):
     """Build/refresh the precomputed mag grid (<griddir>/mag/) of every
     candidate grid via `sedfit --premag`. Cheap when up to date: sedfit
     compares the manifest (filter-archive hash + box coverage) and exits
-    immediately unless the passbands changed."""
+    immediately unless the passbands changed.
+
+    `extra` adds grid sources the campaign itself does not name -- the grids
+    a region file's setups introduce, which would otherwise be fitted without
+    the mag-grid fast path."""
     if not campaign.get("premag", True):
         return
     boxes = gaiaxp_boxes()
+    # every grid the campaign can fit with, including the composite stage's
+    # hot component -- it is not one of the candidates, but its fits go
+    # through the same mag-grid fast path
+    sources = list(campaign["candidates"])
+    cp = campaign.get("composite") or {}
+    if cp.get("enable") and cp.get("sdb"):
+        sources.append(cp["sdb"])
+    sources += list(extra or ())
     dirs = sorted({str(resolve_griddir(cand, g))
-                   for cand in campaign["candidates"]
+                   for cand in sources
                    for g in cand["griddirectories"]})
     for gdir in dirs:
         cmd = [campaign["sedfit"], "--premag", gdir, campaign["refdata"],
@@ -659,7 +1347,7 @@ def ensure_mag_grids(campaign, dash):
                 dash.log(f"mag grid up-to-date: {gdir}")
             elif tok[1] == "DONE":
                 dash.log(f"mag grid ready: {gdir} ({tok[2]} nodes)")
-            elif len(tok) == 3:
+            elif len(tok) == 3 and tok[1].isdigit():
                 if not phase:
                     dash.set_phase(f"premag {Path(gdir).parent.name}",
                                    int(tok[2]), count_stars=False, fits=False)
@@ -685,8 +1373,193 @@ def _sedfit_env():
             "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
 
 
+# R_55 hard limits from src/fitfun.cpp (set_par REJECTS a value or a
+# min/max interval outside them, and the fitter only warns -- the entry is
+# then silently not applied). The reddening tables do contain R55 = 2.426
+# values, so clamping here is not hypothetical.
+R55_HARD_MIN, R55_HARD_MAX = 2.5, 6.0
+R55_DEFAULT = 3.02        # sedfit's built-in initial value
+
+
+def _pf_entries(cand):
+    """The candidate's par_full as {name: (value, freeze, min, max)} plus the
+    original name order."""
+    pf = cand.get("par_full") or {}
+    names = list(pf.get("name", []))
+    out = {}
+    for i, n in enumerate(names):
+        out[n] = tuple(pf[k][i] if k in pf and i < len(pf[k]) else None
+                       for k in ("value", "freeze", "min", "max"))
+    return out, names
+
+
+def _pf_dict(entries, order):
+    """Rebuild a par_full block from _pf_entries output ({} -> None)."""
+    if not order:
+        return None
+    out = {k: [] for k in ("name", "value", "freeze", "min", "max")}
+    for n in order:
+        v, f, lo, hi = entries[n]
+        out["name"].append(n)
+        out["value"].append(v)
+        out["freeze"].append(f)
+        out["min"].append(lo)
+        out["max"].append(hi)
+    return out
+
+
+def _par_frozen(cand, suffix):
+    """Is the candidate's `par` block freezing this model parameter (checked
+    for both the c*_ and c1_ spellings)? None when it does not mention it."""
+    par = cand.get("par") or {}
+    for pre in ("c*_", "c1_"):
+        name = pre + suffix
+        if name in par.get("name", []):
+            return bool(par["freeze"][par["name"].index(name)])
+    return None
+
+
+def coverage_free(campaign, suffix, meta):
+    """Does the star's photometry support freeing this parameter? Applies
+    the campaign's coverage.free_if gate for `suffix` ('z', 'logg', 'R_55',
+    ...); True when coverage rules are off or the parameter is ungated.
+    Missing statistics (no refdata, no reddening prior) fail the conditions
+    that need them: freeing on an unknown is how degenerate fits happen."""
+    cov = campaign.get("coverage") or {}
+    if not cov.get("enable"):
+        return True
+    rule = (cov.get("free_if") or {}).get(suffix)
+    if not rule:
+        return True
+    n = _num(meta.get("n_good_bands"))
+    if n < rule.get("min_points", 0):
+        return False
+    lo, hi = _num(meta.get("lam_min")), _num(meta.get("lam_max"))
+    if rule.get("blue") and not (math.isfinite(lo)
+                                 and lo <= cov["blue_anchor"]):
+        return False
+    if rule.get("red") and not (math.isfinite(hi)
+                                and hi >= cov["red_anchor"]):
+        return False
+    if rule.get("min_span") is not None:
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo > 0
+                and math.log10(hi / lo) >= rule["min_span"]):
+            return False
+    if rule.get("min_e4455") is not None:
+        e = _num(meta.get("E4455_3d"))
+        if not math.isfinite(e):
+            e = _num(meta.get("E4455_los_3d"))
+        if not (math.isfinite(e) and e >= rule["min_e4455"]):
+            return False
+    return True
+
+
+def _r55_entry(campaign, cand, meta):
+    """(value, freeze, min, max) for R_55, or None to leave the candidate's
+    own setting alone. The sightline's R(55) from the reddening tables is
+    the initial value (clamped into sedfit's hard limits: the tables do
+    carry values below 2.5, which set_par would reject outright); it is
+    freed only for stars whose photometry can constrain the reddening law at
+    all -- with little reddening or a short wavelength baseline R(55) is
+    degenerate with E(44-55) and only inflates the other errors.
+
+    A candidate that sets R_55 in its own par_full keeps that setting: an
+    explicit choice in the campaign file outranks the driver's default, so
+    adding the r55 machinery cannot silently change what an existing
+    campaign fits. Drop the candidate's R_55 entry to opt in."""
+    mode = campaign.get("r55")
+    if mode == "ignore" or "R_55" in _pf_entries(cand)[0]:
+        return None                    # candidates keep their own R_55
+    r = _num(meta.get("R55"))
+    have = math.isfinite(r)
+    value = (round(min(max(r, R55_HARD_MIN), R55_HARD_MAX), 4) if have
+             else _num((_pf_entries(cand)[0].get("R_55") or (NAN,))[0]))
+    if not math.isfinite(value):
+        value = R55_DEFAULT
+    free = mode == "free" and coverage_free(campaign, "R_55", meta)
+    if not have and not free:
+        return None                    # nothing to change
+    return (value, 0 if free else 1, R55_HARD_MIN, R55_HARD_MAX)
+
+
+def star_priors(campaign, meta):
+    """The config's "priors" block for one star, or None.
+
+    Currently only E(44-55): the reddening map measured this star's sightline
+    and distance and produced a value WITH an uncertainty, which is what a
+    Gaussian prior expresses. The e_bound box is the alternative and the two
+    are mutually exclusive -- a box says every value inside it is equally
+    good and everything outside impossible, which for a dust-map value is
+    both too weak in the middle and too strong at the edges.
+
+    sigma is the map's own half-interval (E4455_bj_lo..hi, scaled by
+    sigma_scale) floored at sigma_floor, or the campaign's fixed `sigma`
+    where the tables carry no interval. Stars the map does not cover get no
+    prior at all -- their reddening stays free, as it always was."""
+    rp = campaign["reddening_prior"]
+    if not rp["enable"]:
+        return None
+    mu = _num(meta.get("E4455_3d"))
+    if not math.isfinite(mu):
+        return None
+    lo, hi = _num(meta.get("E4455_lo_3d")), _num(meta.get("E4455_hi_3d"))
+    sig = NAN
+    if math.isfinite(lo) and math.isfinite(hi) and hi >= lo:
+        sig = 0.5 * (hi - lo) * float(rp["sigma_scale"])
+    if not math.isfinite(sig) and rp["sigma"] is not None:
+        sig = float(rp["sigma"])
+    if not math.isfinite(sig):
+        sig = 0.0
+    sig = max(sig, float(rp["sigma_floor"]))
+    if not (sig > 0):
+        return None
+    return {"name": ["E_44m55"], "value": [round(max(0.0, mu), 4)],
+            "sigma": [round(sig, 4)]}
+
+
+def star_par_full(campaign, cand, meta):
+    """The candidate's par_full specialised for one star: the E(44-55) bound
+    from the 3D-dust map and the sightline's R(55). Returns None when neither
+    applies (the caller then uses the candidate's own block unchanged).
+
+    Both entries are merged INTO the candidate's par_full rather than
+    replacing it, so a candidate that pins e.g. R_55 itself keeps its
+    setting."""
+    entries, order = _pf_entries(cand)
+    changed = False
+
+    # E(44-55): initial value + a +-e_bound window around the map value.
+    # Keeps degenerate few-band fits from sliding along the Teff/E reddening
+    # ridge into secondary chi^2 minima.
+    width = campaign.get("e_bound")
+    if campaign["reddening_prior"]["enable"]:
+        width = 0        # the prior replaces the box (see star_priors)
+    e3d = _num(meta.get("E4455_3d"))
+    if (width and math.isfinite(e3d) and "E_44m55" not in entries
+            and "E_44m55" not in (cand.get("par") or {}).get("name", [])):
+        e3d = max(0.0, e3d)
+        entries["E_44m55"] = (round(e3d, 4), 0,
+                              round(max(0.0, e3d - width), 4),
+                              round(e3d + width, 4))
+        order.append("E_44m55")
+        changed = True
+
+    r55 = _r55_entry(campaign, cand, meta)
+    if r55 is not None:
+        if "R_55" not in entries:
+            order.append("R_55")
+        entries["R_55"] = r55
+        changed = True
+
+    return _pf_dict(entries, order) if changed else None
+
+
 def write_config(campaign, cand, stardir, meta):
     """One sedfit config for (star, candidate); returns its path."""
+    # safety net: sedfit's JSON reader wants a number for `freeze`, so an
+    # "auto" that reached here unresolved would abort the fit. A candidate
+    # without "auto" flags comes back unchanged, so this costs nothing.
+    cand = resolve_auto_freeze(campaign, cand, meta)
     fit = {**campaign["fit"], **cand.get("fit", {})}
     cfg = {
         "star": f"uid{meta['u_obj_id']}",
@@ -700,8 +1573,14 @@ def write_config(campaign, cand, stardir, meta):
     }
     if "par" in cand:
         cfg["par"] = cand["par"]
-    if "par_full" in cand:
+    pfull = star_par_full(campaign, cand, meta)
+    if pfull is not None:
+        cfg["par_full"] = pfull
+    elif "par_full" in cand:
         cfg["par_full"] = cand["par_full"]
+    priors = star_priors(campaign, meta)
+    if priors is not None:
+        cfg["priors"] = priors
     if "fix_distance" in meta:
         cfg["fix_distance"] = meta["fix_distance"]
         cfg["fix_distance_err"] = meta["fix_distance_err"]
@@ -821,6 +1700,10 @@ def _parse_result_uncached(outdir):
         "chisqr_reduced": float(kv.get("chisqr_reduced", "nan")),
         "nmag_good": int(float(kv.get("nmag_good", "0"))),
         "grid": kv.get("grid", ""),
+        # written only when the fit had priors (chisqr_reduced stays purely
+        # photometric; this is the prior's share of the statistic)
+        "prior_chi2": float(kv.get("prior_chi2", "0")),
+        "dof": int(float(kv.get("dof", "0"))),
     }
     in_table = False
     for line in lines:
@@ -849,10 +1732,21 @@ def _parse_result_uncached(outdir):
 
 
 def quality_key(res):
-    """Ordering key: smaller is better. Failed/NaN fits sort last."""
+    """Ordering key: smaller is better. Failed/NaN fits sort last.
+
+    With priors configured the ranking uses the FULL statistic the fits
+    minimized, chi2_phot + prior_chi2, per degree of freedom: a candidate
+    that buys photometric agreement by pushing the reddening away from its
+    dust-map value has not actually explained the star better, and the same
+    prior applies to every candidate, so the comparison stays fair. Without
+    priors prior_chi2 is 0 and this is the plain (norm_chi_red,
+    chisqr_reduced) ordering, unchanged."""
     n, c = res["norm_chi_red"], res["chisqr_reduced"]
     if not (math.isfinite(n) and math.isfinite(c)):
         return (math.inf, math.inf)
+    pen, dof = res.get("prior_chi2", 0.0), res.get("dof", 0)
+    if pen and dof > 0:
+        c += pen / dof
     return (n, c)
 
 
@@ -900,10 +1794,17 @@ def refit_reasons(campaign, rec):
     teff_gspphot) -- either {**meta, **result} in the pipeline or an output
     row (+ rejoined reddening) in the --refit-existing post-pass.
 
-      e4455    fitted E(44-55) redder than the survey value (wrongly blue)
-      outliers > outlier_frac of the prepared points flagged as sed_outlier
-      gap      HRD position between the main sequence and the WD track
-      sub_wd   HRD position below the WD cooling track
+      e4455     fitted E(44-55) redder than the survey value (wrongly blue)
+      outliers  > outlier_frac of the prepared points flagged as sed_outlier
+      gap       HRD position between the main sequence and the WD track
+      sub_wd    HRD position below the WD cooling track
+      teff_wide Teff confidence interval wider than teff_wide_rel * Teff
+      cool_z    cool dwarf (dK/dM) fitted with a frozen metallicity
+      ob_logg   hot star (OB) fitted with a frozen surface gravity
+
+    cool_z/ob_logg are classification triggers, not failure triggers: they
+    fire on a perfectly good fit whose parameter set was too restrictive for
+    that kind of star. Both are off by default.
     """
     rf = campaign["refit"]
     reasons = []
@@ -931,6 +1832,20 @@ def refit_reasons(campaign, rec):
         elif (wd + rf["wd_margin_dex"] <= logl
                 <= zams_logl(teff) - rf["ms_margin_dex"]):
             reasons.append("gap")
+    t_lo, t_hi = _num(rec.get("p_c1_teff_lo")), _num(rec.get("p_c1_teff_hi"))
+    if (teff > 0 and math.isfinite(t_lo) and math.isfinite(t_hi)
+            and t_hi - t_lo > rf["teff_wide_rel"] * teff):
+        reasons.append("teff_wide")
+    # spectral-type triggers: the fit is fine, but a parameter this kind of
+    # star needs was frozen (the base pass freezes what the coverage rules
+    # cannot justify -- for these stars the parameter is worth a second fit
+    # even on marginal data, because frozen it is simply wrong)
+    logg = _num(rec.get("p_c1_logg"))
+    if (rf["cool_z"] and 0 < teff <= rf["cool_z_teff_max"]
+            and logg >= rf["cool_z_logg_min"]):
+        reasons.append("cool_z")
+    if rf["ob_logg"] and teff >= rf["ob_logg_teff_min"]:
+        reasons.append("ob_logg")
     return reasons
 
 
@@ -983,12 +1898,83 @@ def loose_candidate(campaign, base):
     return out
 
 
-def binary_candidate(campaign, t1, t2):
+def _free_par_candidate(campaign, base, rec, name, suffix, init=None):
+    """Copy of the star's winning candidate with one model parameter freed
+    (and started from the adopted fit, or `init`). None when the candidate's
+    grid cannot vary that parameter, or the base fit already had it free --
+    refitting an already-free parameter from its own solution just repeats
+    the fit. (A grid parameter the candidate does not mention at all is
+    already free: sedfit only freezes single-node axes.)"""
+    axes = grid_axes(campaign, base)
+    lo, hi = axes.get(suffix, (NAN, NAN))
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        return None
+    if _par_frozen(base, suffix) is not True:
+        return None
+    if init is None:
+        init = _num(rec.get(f"p_c1_{suffix}"))
+    if not math.isfinite(init):
+        init = 0.5 * (lo + hi)
+    par = {k: list(v) for k, v in (base.get("par") or {
+        "name": [], "value": [], "freeze": []}).items()}
+    # the pass asks "does this one extra degree of freedom improve the
+    # adopted solution?", so it restarts FROM that solution rather than from
+    # the campaign's generic initial values -- otherwise it is a fresh fit
+    # that happens to have one more free parameter, and a worse chi^2 says
+    # nothing about the parameter.
+    for i, (n, frozen) in enumerate(zip(par["name"], par["freeze"])):
+        if frozen:
+            continue
+        sfx = _par_suffix(n)
+        v = _num(rec.get(f"p_c1_{sfx}"))
+        a_lo, a_hi = axes.get(sfx, (NAN, NAN))
+        if math.isfinite(v) and math.isfinite(a_lo):
+            par["value"][i] = round(min(max(v, a_lo), a_hi), 3)
+    val = round(min(max(init, lo), hi), 3)
+    for pre in ("c*_", "c1_"):
+        if pre + suffix in par["name"]:
+            i = par["name"].index(pre + suffix)
+            par["value"][i], par["freeze"][i] = val, 0
+            break
+    else:
+        par["name"].append("c*_" + suffix)
+        par["value"].append(val)
+        par["freeze"].append(0)
+    out = dict(base)
+    out["name"] = name
+    out["par"] = par
+    return out
+
+
+def cool_z_candidate(campaign, base, rec):
+    """dK/dM second pass with the metallicity free. Cool dwarfs' optical
+    fluxes are reshaped by line/molecular blanketing, so a z frozen at the
+    campaign default (or at the GSP-Phot prior) biases Teff -- and with it
+    the radius. Starts from the Gaia prior where there is one."""
+    return _free_par_candidate(campaign, base, rec, RF_COOL_Z, "z",
+                               init=_num(rec.get("mh_gspphot")))
+
+
+def ob_logg_candidate(campaign, base, rec):
+    """OB second pass with the surface gravity free. The Balmer jump makes
+    logg a genuine broadband observable for hot stars, and it is what
+    separates a main-sequence B star from a blue horizontal-branch star or a
+    subdwarf -- the ZAMS logg the base pass assumes prejudges exactly that.
+    Starts from the base fit's (assumed) value."""
+    return _free_par_candidate(campaign, base, rec, RF_OB_LOGG, "logg")
+
+
+def binary_candidate(campaign, t1, t2, meta=None):
     """Two-component candidate: the refit.binary_grids candidates' first
     grids stacked, their single-component par blocks translated to c1_/c2_,
-    and the components' initial Teffs set to t1/t2 (clamped per grid)."""
+    and the components' initial Teffs set to t1/t2 (clamped per grid).
+
+    The sources go through resolve_auto_freeze first (each against its own
+    grid's axes), so a campaign using "auto" freeze flags cannot leak them
+    into the two-component config."""
     byname = {c["name"]: c for c in campaign["candidates"]}
-    srcs = [byname[n] for n in campaign["refit"]["binary_grids"]]
+    srcs = [resolve_auto_freeze(campaign, byname[n], meta or {})
+            for n in campaign["refit"]["binary_grids"]]
     grids, bpaths = [], []
     par = {"name": [], "value": [], "freeze": []}
     pfull = {"name": [], "value": [], "freeze": [], "min": [], "max": []}
@@ -1032,23 +2018,149 @@ def binary_candidate(campaign, t1, t2):
     return out
 
 
+def _railed(campaign, cand, rec, tol):
+    """Which FREE grid axes of the adopted single-component fit sit on an
+    edge of their grid ('the fit ran into the grid boundary'): the model
+    cannot follow the star any further in that direction, so the value it
+    reports is a limit, not a measurement. Frozen axes are skipped -- a
+    frozen value that happens to coincide with an edge says nothing about
+    the fit."""
+    hits = []
+    tmin, tmax, gmin, gmax = grid_ranges(campaign, cand)
+    for suffix, val, lo, hi in (
+            ("teff", _num(rec.get("p_c1_teff")), tmin, tmax),
+            ("logg", _num(rec.get("p_c1_logg")), gmin, gmax)):
+        if not math.isfinite(val) or _par_frozen(cand, suffix):
+            continue
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            continue
+        for edge in (lo, hi):
+            if abs(val - edge) <= tol * max(abs(edge), 1.0):
+                hits.append(suffix)
+                break
+    return hits
+
+
+def composite_fails(campaign, base, rec):
+    """Does the adopted single-star solution fail to describe this star?
+    Either the excess noise the fit needed exceeds the threshold, or a free
+    grid axis is railed. Returns the reason detail (a short string) or None.
+    """
+    cp = campaign["composite"]
+    if not cp["enable"]:
+        return None
+    n = _num(rec.get("norm_chi_red"))
+    if math.isfinite(n) and n > cp["norm_chi_red"]:
+        return "chi2"
+    rails = _railed(campaign, base, rec, cp["rail_tol"])
+    if rails:
+        return "rail_" + "_".join(rails)
+    ms = campaign.get("ms_first")
+    if cp["mr_implausible"] and ms and not ms_plausible(rec, ms):
+        return "radius"
+    # a fit that produced no statistic at all (sedfit failed on this star)
+    # is not evidence for a composite; leave it to the failure bookkeeping
+    return None
+
+
+def composite_candidate(campaign, comp, meta):
+    """One hot-subdwarf + main-sequence candidate: component 1 is the
+    campaign's prescribed hot star (a standard sdB unless the campaign says
+    otherwise), component 2 the ms_candidate's grid seeded at this
+    companion's temperature.
+
+    The surface ratio -- the parameter that actually decides whether a
+    composite is detected -- starts at (R_companion / R_sdB)^2 and is the
+    only extra free parameter: an sdB contributes a few percent of the
+    optical flux of an F star, so a fit started at sur_ratio = 1 sits in a
+    region of parameter space no real composite occupies."""
+    cp = campaign["composite"]
+    byname = {c["name"]: c for c in campaign["candidates"]}
+    ms_src = resolve_auto_freeze(campaign, byname[cp["ms_candidate"]], meta)
+    sdb_src = cp["sdb"]
+    grids, bpaths = [], []
+    par = {"name": [], "value": [], "freeze": []}
+    pfull = {"name": [], "value": [], "freeze": [], "min": [], "max": []}
+
+    for comp_no, src in ((1, sdb_src), (2, ms_src)):
+        grids.append(src["griddirectories"][0])
+        for bp in src.get("bpaths", ["./"]):
+            if bp not in bpaths:
+                bpaths.append(bp)
+        p = src.get("par", {"name": [], "value": [], "freeze": []})
+        for n, v, f in zip(p["name"], p["value"], p["freeze"]):
+            if n.startswith(("c*_", "c1_")):
+                n = f"c{comp_no}_" + n.split("_", 1)[1]
+            par["name"].append(n)
+            par["value"].append(v)
+            par["freeze"].append(f)
+        pf = src.get("par_full")
+        if pf:
+            for i, n in enumerate(pf["name"]):
+                if n.startswith(("c*_", "c1_")):
+                    n = f"c{comp_no}_" + n.split("_", 1)[1]
+                elif comp_no > 1:
+                    continue          # shared entries (R_55) only once
+                if n in pfull["name"]:
+                    continue
+                pfull["name"].append(n)
+                for key in ("value", "freeze", "min", "max"):
+                    pfull[key].append(pf[key][i])
+
+    # the companion's seed overrides whatever the ms candidate carried
+    tmin, tmax, gmin, gmax = grid_ranges(campaign, ms_src)
+    teff = round(min(max(float(comp["teff"]), tmin), tmax), 1)
+    _set_entry(par, "c2_teff", teff, 0)
+    if comp.get("logg") is not None:
+        _set_entry(par, "c2_logg",
+                   round(min(max(float(comp["logg"]), gmin), gmax), 3), 1)
+    sur = comp.get("sur_ratio")
+    if sur is None:
+        radius = float(comp.get("radius", 1.0))
+        sur = (radius / float(cp["sdb_radius"])) ** 2
+    _set_entry(par, "c2_sur_ratio", round(float(sur), 4), 0)
+
+    out = {"name": CP_PREFIX + str(comp["name"]),
+           "griddirectories": grids, "bpaths": bpaths, "par": par}
+    if pfull["name"]:
+        out["par_full"] = pfull
+    return out
+
+
+def _set_entry(par, name, value, freeze):
+    """Set (or append) one entry of a `par` block in place."""
+    if name in par["name"]:
+        i = par["name"].index(name)
+        par["value"][i] = value
+        par["freeze"][i] = freeze
+    else:
+        par["name"].append(name)
+        par["value"].append(value)
+        par["freeze"].append(freeze)
+
+
 def plan_refits(campaign, base, rec):
     """(trigger reasons, refit candidate dicts) for one star; `base` is the
     star's winning campaign candidate, `rec` the flat record refit_reasons
     describes. No triggers -> ([], [])."""
     reasons = refit_reasons(campaign, rec)
+    cp_detail = composite_fails(campaign, base, rec)
+    if cp_detail:
+        reasons = reasons + [CP_REASON + ":" + cp_detail]
     if not reasons:
         return [], []
     rf = campaign["refit"]
-    fired = set(reasons)
+    fired = {r.split(":", 1)[0] for r in reasons}
     cands = []
-    if fired & {"e4455", "sub_wd"}:
+    if fired & {"e4455", "sub_wd", "teff_wide"}:
+        # teff_wide: the fit is trapped in a shallow secondary minimum along
+        # the Teff/E ridge -- restart from the GSP-Phot (or cooler) seed
         c = redder_candidate(campaign, base, rec)
         if c:
             cands.append(c)
     if "outliers" in fired:
         cands.append(loose_candidate(campaign, base))
-    if fired & {"e4455", "outliers", "gap"}:
+    if rf["binary"] and fired & {"e4455", "outliers", "gap"}:
         t_fit = _num(rec.get("p_c1_teff"))
         tg = _num(rec.get("teff_gspphot"))
         if "gap" in fired and t_fit > 0:
@@ -1060,7 +2172,19 @@ def plan_refits(campaign, base, rec):
         else:
             t1 = None
         if t1 is not None:
-            cands.append(binary_candidate(campaign, t1, t2))
+            cands.append(binary_candidate(campaign, t1, t2, rec))
+    # spectral-type passes: one extra free parameter each, on the winning
+    # candidate's own grid
+    for fires, build in (("cool_z", cool_z_candidate),
+                         ("ob_logg", ob_logg_candidate)):
+        if fires in fired:
+            c = build(campaign, base, rec)
+            if c:
+                cands.append(c)
+    # composite pass: one two-component fit per companion seed
+    if cp_detail:
+        cands += [composite_candidate(campaign, comp, rec)
+                  for comp in campaign["composite"]["companions"]]
     return reasons, cands
 
 
@@ -1139,6 +2263,37 @@ def main():
                          "stored rows, refit only the flagged stars and "
                          "rewrite each table with the adopted best solution "
                          "(no full refit; --pixels restricts the tables)")
+
+    rg = ap.add_argument_group(
+        "region refits",
+        "Refit the stars in a drawn/queried region of a diagram with extra "
+        "setups (see scripts/regions.py for the file format; draw the "
+        "polygons with bulk_plot.py --draw-regions).")
+    rg.add_argument("--regions", metavar="FILE",
+                    help="region file: post-pass over the written result "
+                         "tables that refits the stars falling in each "
+                         "region with that region's extra setups, records "
+                         "every result in cand_rg_* columns and adopts the "
+                         "new solution per the region's 'adopt' mode")
+    rg.add_argument("--regions-out", metavar="DIR",
+                    help="where the updated tables go (default: "
+                         "<out_root>_rg); untouched tables are linked "
+                         "through, so the directory is a complete campaign")
+    rg.add_argument("--in-place", action="store_true",
+                    help="rewrite the campaign's OWN tables instead "
+                         "(atomically, per table) -- there is no second "
+                         "copy to fall back on")
+    rg.add_argument("--max-tables", type=int, metavar="N",
+                    help="only process the first N result tables -- try a "
+                         "region file on a couple of them before committing "
+                         "to the whole campaign")
+    rg.add_argument("--dry-run", action="store_true",
+                    help="report how many stars each region and setup would "
+                         "take and stop; reads only the result tables")
+    rg.add_argument("--no-extract-cache", action="store_true",
+                    help="read the selected stars straight from the "
+                         "campaign's SED tables instead of caching them "
+                         "first (only sensible when those are small)")
     args = ap.parse_args()
     campaign = load_campaign(args.campaign)
     if args.jobs:
@@ -1152,8 +2307,27 @@ def main():
     out_root = Path(campaign["out_root"])
     out_root.mkdir(parents=True, exist_ok=True)
 
+    spec = None
+    if args.regions:
+        try:
+            spec = regions.load_regions(args.regions, campaign)
+        except regions.RegionError as e:
+            sys.exit(f"bulk_fit: {e}")
+        if not spec["regions"]:
+            sys.exit(f"bulk_fit: {args.regions} defines no regions")
+        # the region file records the campaign its polygons were drawn
+        # against; running it against a different one silently resolves the
+        # setups from the wrong candidates
+        named = regions.campaign_path(spec, args.regions)
+        if named and named.resolve() != Path(args.campaign).resolve():
+            print(f"bulk_fit: WARNING: {args.regions} was written for "
+                  f"{named}, not {args.campaign} -- its setups resolve "
+                  f"against the campaign given here", file=sys.stderr)
+
     with Dashboard(enabled=not args.no_tui) as dash:
-        if args.refit_existing:
+        if spec is not None:
+            _region_refit(campaign, spec, args, work_root, out_root, dash)
+        elif args.refit_existing:
             _refit_existing(campaign, args, work_root, out_root, dash)
         else:
             _run_campaign(campaign, args, work_root, out_root, dash)
@@ -1165,13 +2339,15 @@ def _fit_batch(campaign, pix, stars, cfgs, work_root, dash, clean):
     unit. All candidate configs come pre-written from the prep stage
     (cfgs: {stardir: {candidate: path}}); the fallback write covers stars
     prepped by older paths."""
-    label = f"pixel {pix}" if pix is not None else "by-id selection"
-    name = f"hpx_{pix:07d}" if pix is not None else "byid"
+    label, name = _unit_names(pix)
     ms = campaign.get("ms_first")
 
     def cfg_for(cand, stardir, meta, per_star=None):
         return (cfgs.get(stardir, {}).get(cand["name"])
-                or write_config(campaign, per_star or cand, stardir, meta))
+                or write_config(campaign,
+                                per_star or resolve_auto_freeze(
+                                    campaign, cand, meta),
+                                stardir, meta))
 
     accepted = {}
     nfits = 0
@@ -1236,16 +2412,18 @@ def _refit_batch(campaign, pix, stars, accepted, work_root, dash, clean):
     ({stardir: (reasons, [refit cand names])}, n_fits)."""
     if not campaign["refit"]["enable"] or not stars:
         return {}, 0
-    label = f"pixel {pix}" if pix is not None else "by-id selection"
-    name = f"hpx_{pix:07d}" if pix is not None else "byid"
+    label, name = _unit_names(pix)
     byname = {c["name"]: c for c in campaign["candidates"]}
     info, cfgs = {}, []
     for stardir, meta in stars:
         best, res, _ = _adopted(campaign, stardir, accepted)
         if res is None:
             continue
-        reasons, cands = plan_refits(campaign, byname[best],
-                                     {**meta, **res})
+        # the refits build on what this star was actually fitted with, so
+        # the winning candidate's "auto" freeze flags are resolved first
+        reasons, cands = plan_refits(
+            campaign, resolve_auto_freeze(campaign, byname[best], meta),
+            {**meta, **res})
         if reasons:
             info[stardir] = (reasons, [c["name"] for c in cands])
         for c in cands:
@@ -1309,7 +2487,7 @@ def _collect_batch(campaign, pix, stars, accepted, refits, out_base, clean,
     write the unit's output table (this is what marks the unit done for the
     resume logic). Runs on the _Collector thread during the next unit's
     fits: only dash.log (thread-safe) touches the UI."""
-    label = f"pixel {pix}" if pix is not None else "by-id selection"
+    label, _ = _unit_names(pix)
     ms = campaign.get("ms_first")
     cand_names = [c["name"] for c in campaign["candidates"]]
     rows = []
@@ -1324,7 +2502,19 @@ def _collect_batch(campaign, pix, stars, accepted, refits, out_base, clean,
                "ra": meta["ra"], "dec": meta["dec"],
                "ruwe": meta["ruwe"],
                "n_good_bands": meta["n_good_bands"],
-               "E4455_3d": meta.get("E4455_3d", NAN)}
+               # quality/coverage columns the plotting filters work on
+               "lam_min": meta.get("lam_min", NAN),
+               "lam_max": meta.get("lam_max", NAN),
+               "plx_rel_err": meta.get("plx_rel_err", NAN),
+               # the quantities a numeric pre-selection cuts on, so the
+               # output table can be re-cut without going back to the SED
+               # table (NaN on tables without Gaia BP/RP or a parallax)
+               "bp_rp": meta.get("bp_rp", NAN),
+               "dist_pc": meta.get("dist_pc", NAN),
+               "E4455_3d": meta.get("E4455_3d", NAN),
+               "E4455_lo_3d": meta.get("E4455_lo_3d", NAN),
+               "E4455_hi_3d": meta.get("E4455_hi_3d", NAN),
+               "R55_table": meta.get("R55", NAN)}
         if ms:
             row["ms_accepted"] = bool(accepted.get(stardir, False))
         for name in (c["name"] for c in campaign["candidates"]):
@@ -1333,6 +2523,9 @@ def _collect_batch(campaign, pix, stars, accepted, refits, out_base, clean,
                 r["norm_chi_red"] if r else NAN
             row[f"cand_{name}_chisqr_reduced"] = \
                 r["chisqr_reduced"] if r else NAN
+            if campaign["store_all_candidates"] and r:
+                row.update({f"cand_{name}_{k}": v for k, v in r.items()
+                            if k.startswith("p_")})
         # refit stage: record the fired triggers, parse the refit results
         # and let them compete with the adopted campaign result
         reasons, rf_names = refits.get(stardir, ((), ()))
@@ -1371,6 +2564,18 @@ def _run_campaign(campaign, args, work_root, out_root, dash):
     # ---- 0. mag-grid preprocessing (no-op when the passbands are unchanged)
     ensure_mag_grids(campaign, dash)
 
+    # ---- 0b. extract cache (id-selected campaigns): pull the selected stars'
+    #          SED rows out of the huge source shards ONCE into a compact
+    #          sed_xgaia-shaped cache and fit from there. Repointing sed_dir
+    #          is all it takes -- pixel_rows_by_ids reads the cache unchanged.
+    ec = campaign.get("extract_cache")
+    if ec and _selection_ids(dict(campaign["selection"])) \
+            and not (args.pixels):
+        cache_dir = Path(ec) if isinstance(ec, str) else work_root / "sed_cache"
+        build_extract_cache(campaign, dict(campaign["selection"]),
+                            cache_dir, dash.log)
+        campaign["sed_dir"] = str(cache_dir)
+
     # ---- 1. plan: one work unit per pixel; units with an existing result
     #         table are skipped (resume)
     sel, pending, est = plan_batches(campaign, args, out_root, dash)
@@ -1403,7 +2608,8 @@ def _run_campaign(campaign, args, work_root, out_root, dash):
     try:
         for pix, base, stars, cfgs, n_skip in prefetched(
                 prepared_batches(campaign, sel, pending, work_root,
-                                 dash.log, prep_pool)):
+                                 dash.log, prep_pool),
+                depth=campaign["prefetch"]):
             n_units += 1
             tot_skip += n_skip
             accepted, refits = {}, {}
@@ -1483,13 +2689,18 @@ def _refit_existing(campaign, args, work_root, out_root, dash):
             srow = srows.get(uid)
             rec = dict(row)
             if srow:
-                for k in ("E4455_3d", "E4455_los_3d", "teff_gspphot"):
+                for k in ("E4455_3d", "E4455_los_3d", "teff_gspphot",
+                          "mh_gspphot", "R55"):
                     if k not in rec or not math.isfinite(_num(rec.get(k))):
                         rec[k] = srow.get(k)
             base = byname.get(row["best_candidate"])
             if base is None:
                 continue
-            reasons, cands = plan_refits(campaign, base, rec)
+            # tables written before the coverage columns have no lam_min/
+            # lam_max, so the gated parameters resolve to "frozen" -- which
+            # is exactly what those runs fitted
+            reasons, cands = plan_refits(
+                campaign, resolve_auto_freeze(campaign, base, rec), rec)
             if not reasons:
                 row["refit_reasons"] = ""
                 continue
@@ -1500,7 +2711,7 @@ def _refit_existing(campaign, args, work_root, out_root, dash):
             meta = sed_local.prepare_star(
                 srow, pixdir / str(uid), campaign["distance"],
                 campaign["reddening"], campaign["keep_blends"],
-                campaign["min_points"])
+                campaign["min_points"], refdata=campaign["refdata"])
             if meta is None:
                 continue
             for c in cands:
@@ -1549,6 +2760,329 @@ def _refit_existing(campaign, args, work_root, out_root, dash):
     dash.log(f"refit-existing: {len(tables)} table(s), {tot_flag} stars "
              f"flagged, {tot_fits} refits, {tot_adopt} adoptions in "
              f"{_fmt_dur(time.time() - t0)}")
+
+
+# ---------------------------------------------------------------------------
+# region-driven refit pass (--regions)
+# ---------------------------------------------------------------------------
+
+_ADOPT_RANK = {"never": 0, "better": 1, "always": 2}
+
+
+def _result_tables(out_root, pixels=None):
+    """The campaign's written result tables, in a stable order. Both unit
+    namings are accepted: hpx_NNNNNNN (one pixel per unit) and part_NNNN
+    (byte-packed pixel groups / id parts)."""
+    tables = sorted(list(out_root.glob("hpx_*.parquet"))
+                    + list(out_root.glob("part_*.parquet")))
+    if pixels:
+        want = {f"hpx_{p:07d}.parquet" for p in pixels}
+        tables = [t for t in tables if t.name in want]
+    return tables
+
+
+def _region_plan(campaign, spec, tables, dash):
+    """Sweep the result tables and decide which stars get which setups.
+
+    Returns ({table name: {u_obj_id: ({setup: adopt mode}, [region names])}},
+    {region name: star count}, {setup name: star count}). The sweep reads
+    only the result tables (a few hundred MB), never the SED tables, so a
+    --dry-run costs seconds."""
+    try:
+        import pandas as pd
+    except ImportError:
+        sys.exit("bulk_fit: --regions needs pandas (the region masks are "
+                 "evaluated on the result tables)")
+    import pyarrow.parquet as pq
+    plan = {}
+    per_region = {r["name"]: 0 for r in spec["regions"]}
+    per_setup = {}
+    for tbl in tables:
+        df = pq.read_table(tbl).to_pandas()
+        if not len(df) or "u_obj_id" not in df.columns:
+            continue
+        uids = df["u_obj_id"].to_numpy()
+        hits = {}
+        for region in spec["regions"]:
+            try:
+                mask = regions.region_mask(df, region)
+            except regions.RegionError as e:
+                sys.exit(f"bulk_fit: {e}")
+            n = int(mask.sum())
+            if not n:
+                continue
+            per_region[region["name"]] += n
+            for uid in uids[mask]:
+                want, names = hits.setdefault(int(uid), ({}, []))
+                names.append(region["name"])
+                for s in region["setups"]:
+                    cur = want.get(s)
+                    if cur is None or _ADOPT_RANK[region["adopt"]] > \
+                            _ADOPT_RANK[cur]:
+                        want[s] = region["adopt"]
+                    per_setup[s] = per_setup.get(s, 0) + (cur is None)
+        if hits:
+            plan[tbl.name] = hits
+    return plan, per_region, per_setup
+
+
+def _region_star_candidates(campaign, spec, want, meta, rec, dash, uid):
+    """Every candidate one star's setups produce, with the adoption mode each
+    of them inherits from the setup. Returns ([candidates], {name: mode})."""
+    cands, modes = [], {}
+    for setup, mode in want.items():
+        try:
+            built = regions.setup_candidates(campaign, setup,
+                                             spec["setups"][setup], meta, rec)
+        except regions.RegionError as e:
+            sys.exit(f"bulk_fit: {e}")
+        except Exception as e:
+            dash.log(f"WARNING: star {uid}: setup '{setup}' could not be "
+                     f"built ({type(e).__name__}: {e}) -- skipped")
+            continue
+        for c in built:
+            cands.append(c)
+            modes[c["name"]] = mode
+    return cands, modes
+
+
+def _region_prepare(campaign, uids, pixdir, dash):
+    """Prepare the selected stars of one table: fetch their SED rows (grouped
+    by the HEALPix pixel encoded in the id), join Gaia and the reddening
+    tables, and write the per-star work dirs. Returns {uid: (stardir, meta)}.
+    """
+    by_pix = {}
+    for uid in uids:
+        by_pix.setdefault(_gaia_pixel(uid), []).append(uid)
+    out = {}
+    n_missing = n_thin = 0
+    for pix, ids in sorted(by_pix.items()):
+        try:
+            srows = sed_local.pixel_rows_by_ids(campaign["sed_dir"], pix, ids)
+        except FileNotFoundError:
+            srows = []
+        if campaign["gaia_store"] and srows:
+            sed_local.attach_gaia(srows, campaign["gaia_store"], pix)
+        if campaign["reddening"] == "table" and srows:
+            sed_local.attach_reddening_table(
+                srows, campaign["reddening_tables"], pix)
+        found = set()
+        for srow in srows:
+            uid = int(srow["u_obj_id"])
+            found.add(uid)
+            stardir = pixdir / str(uid)
+            meta = sed_local.prepare_star(
+                srow, stardir, campaign["distance"], campaign["reddening"],
+                campaign["keep_blends"], campaign["min_points"],
+                refdata=campaign["refdata"])
+            if meta is None:
+                n_thin += 1
+                continue
+            out[uid] = (stardir, meta)
+        n_missing += len(set(ids) - found)
+    if n_missing or n_thin:
+        dash.log(f"  {n_missing} star(s) not found in the SED tables, "
+                 f"{n_thin} with too few photometry points -- left unchanged")
+    return out
+
+
+def _region_extract_cache(campaign, plan, work_root, dash):
+    """Pull every selected star's SED row out of the (huge) source shards
+    once, into a compact cache, and repoint sed_dir at it. This is what makes
+    a region pass cost minutes: the stars are scattered over thousands of
+    shards, and a by-id read of a source shard decodes a whole row group.
+
+    Location: the campaign's 'extract_cache' when it names a directory, else
+    <work_root>/sed_cache. --no-extract-cache reads the source tables
+    directly (right only when they are already small)."""
+    ids = sorted({uid for hits in plan.values() for uid in hits})
+    if not ids:
+        return
+    ec = campaign.get("extract_cache")
+    cache_dir = Path(ec) if isinstance(ec, str) else work_root / "sed_cache"
+    build_extract_cache(campaign, {"ids": ids}, cache_dir, dash.log)
+    campaign["sed_dir"] = str(cache_dir)
+
+
+def _region_adopt(row, cands, modes, campaign, results):
+    """Merge one star's region fits into its stored row: record every result,
+    then adopt by the setups' modes -- 'always' replaces the stored solution
+    outright (the best of the always-setups if there are several), 'better'
+    competes with it on quality_key, 'never' is recorded only."""
+    always, better = {}, {}
+    for c in cands:
+        r = results.get(c["name"])
+        if r is None:
+            continue
+        row[f"cand_{c['name']}_norm_chi_red"] = r["norm_chi_red"]
+        row[f"cand_{c['name']}_chisqr_reduced"] = r["chisqr_reduced"]
+        if campaign["store_all_candidates"]:
+            row.update({f"cand_{c['name']}_{k}": v for k, v in r.items()
+                        if k.startswith("p_")})
+        (always if modes[c["name"]] == "always" else
+         better if modes[c["name"]] == "better" else {})[c["name"]] = r
+    if always:
+        best = min(always, key=lambda k: quality_key(always[k]))
+        row["best_candidate"] = best
+        row.update(always[best])
+        return True
+    if better:
+        # "" is the stored solution; it keeps the prior penalty it was
+        # ranked with, so the comparison is the one the campaign made
+        pool = dict(better)
+        pool[""] = {"norm_chi_red": _num(row.get("norm_chi_red")),
+                    "chisqr_reduced": _num(row.get("chisqr_reduced")),
+                    "prior_chi2": _num(row.get("prior_chi2")) or 0.0,
+                    "dof": _num(row.get("dof")) or 0}
+        best = min(pool, key=lambda k: quality_key(pool[k]))
+        if best:
+            row["best_candidate"] = best
+            row.update(pool[best])
+            return True
+    return False
+
+
+def _region_refit(campaign, spec, args, work_root, out_root, dash):
+    """--regions: post-pass over the already-written result tables. Stars
+    that fall in a region of the region file are refitted with that region's
+    extra setups; everything tried is recorded in cand_rg_* columns and the
+    region's adoption mode decides whether the new solution replaces the old
+    one. Writes a fresh out_root (untouched tables linked through) unless
+    --in-place rewrites the campaign's own tables."""
+    tables = _result_tables(out_root, args.pixels)
+    if not tables:
+        dash.log(f"regions: no result tables in {out_root}")
+        return
+    if args.max_tables:
+        tables = tables[:args.max_tables]
+        dash.log(f"regions: limited to the first {len(tables)} table(s)")
+    dash.set_phase(f"regions: scanning {len(tables)} result table(s)", None,
+                   count_stars=False, fits=False)
+    t0 = time.time()
+    plan, per_region, per_setup = _region_plan(campaign, spec, tables, dash)
+    n_stars = sum(len(h) for h in plan.values())
+    for r in spec["regions"]:
+        dash.log(f"region '{r['name']}': {per_region[r['name']]} star(s), "
+                 f"setups {','.join(r['setups']) or '(none)'}, "
+                 f"adopt={r['adopt']}")
+    for s, n in sorted(per_setup.items()):
+        dash.log(f"setup '{s}': {n} star(s) x "
+                 f"{len(regions.setup_names(campaign, s, spec['setups'][s]))} "
+                 f"fit(s)")
+    dash.log(f"regions: {n_stars} star(s) selected in "
+             f"{len(plan)}/{len(tables)} table(s) "
+             f"({_fmt_dur(time.time() - t0)})")
+    if args.dry_run:
+        dash.log("regions: --dry-run, no fits")
+        return
+    if not n_stars:
+        return
+
+    dest = out_root if args.in_place else (
+        Path(args.regions_out) if args.regions_out
+        else Path(str(out_root).rstrip("/") + "_rg"))
+    if not args.in_place:
+        if dest.resolve() == out_root.resolve():
+            sys.exit("bulk_fit: --regions-out is the campaign's own out_root "
+                     "-- pass --in-place if you really mean to rewrite it")
+        dest.mkdir(parents=True, exist_ok=True)
+        dash.log(f"regions: writing to {dest} (the campaign's own tables "
+                 f"are left untouched)")
+    ensure_mag_grids(campaign, dash, extra=[
+        g for name, setup in spec["setups"].items()
+        if name in {s for r in spec["regions"] for s in r["setups"]}
+        for g in regions.setup_grid_sources(campaign, name, setup)])
+    if not args.no_extract_cache:
+        _region_extract_cache(campaign, plan, work_root, dash)
+    clean = not args.keep_work and (args.clean or campaign["clean"])
+
+    import pyarrow.parquet as pq
+    tot_fits = tot_adopt = tot_stars = 0
+    for tbl in tables:
+        outp = dest / tbl.name
+        hits = plan.get(tbl.name)
+        if not args.in_place and outp.exists() and not args.overwrite:
+            continue                      # resume
+        if not hits:
+            if not args.in_place:
+                _link_through(tbl, outp)
+            continue
+        rows = pq.read_table(tbl).to_pylist()
+        pixdir = work_root / "regions" / tbl.stem
+        dash.set_phase(f"{tbl.name}: preparing {len(hits)} star(s)", None,
+                       count_stars=False, fits=False)
+        prepared = _region_prepare(campaign, sorted(hits), pixdir, dash)
+        cfgs, per_star = [], {}
+        for row in rows:
+            uid = int(row["u_obj_id"])
+            hit = hits.get(uid)
+            if hit is None:
+                continue
+            want, names = hit
+            row["regions"] = ",".join(names)
+            if uid not in prepared:
+                continue
+            stardir, meta = prepared[uid]
+            # the stored result is what the recipes read the base fit from;
+            # meta fills in what the table does not carry (the GSP-Phot
+            # prior, the coverage span). Nulls never clobber a real value.
+            rec = {**meta, **{k: v for k, v in row.items() if v is not None}}
+            cands, modes = _region_star_candidates(campaign, spec, want, meta,
+                                                   rec, dash, uid)
+            if not cands:
+                continue
+            row["region_setups"] = ",".join(c["name"] for c in cands)
+            for c in cands:
+                cfgs.append((c["name"],
+                             write_config(campaign, c, stardir, meta)))
+            per_star[uid] = (row, stardir, cands, modes)
+        if cfgs:
+            cfgs.sort(key=lambda t: t[0])   # group by candidate: fewer grid
+            paths = [p for _, p in cfgs]    # reloads per sedfit process
+            dash.set_phase(f"{tbl.name}: region fits ({len(per_star)} stars)",
+                           len(paths), count_stars=False)
+            run_multi(campaign, paths,
+                      work_root / "logs" / f"{tbl.stem}_rg", dash, clean)
+            tot_fits += len(paths)
+        n_adopt = 0
+        for uid, (row, stardir, cands, modes) in per_star.items():
+            results = {}
+            for c in cands:
+                r = parse_result(stardir / f"cand_{c['name']}")
+                if r is not None:
+                    results[c["name"]] = r
+                _parse_cache.pop(str(stardir / f"cand_{c['name']}"), None)
+            n_adopt += _region_adopt(row, cands, modes, campaign, results)
+        if clean:
+            shutil.rmtree(pixdir, ignore_errors=True)
+        tot_adopt += n_adopt
+        tot_stars += len(per_star)
+        # atomic: an interrupted pass never leaves a half-written table
+        final = tbl if args.in_place else outp
+        tmp = final.parent / ("_tmp_" + final.stem)
+        write_table(rows, tmp, dash.log)
+        if not tmp.with_suffix(".parquet").exists():
+            # write_table fell back to CSV (no pyarrow); keep the pair
+            # consistent rather than replacing a parquet with nothing
+            os.replace(tmp.with_suffix(".csv"), final.with_suffix(".csv"))
+        else:
+            os.replace(tmp.with_suffix(".parquet"), final)
+        dash.log(f"{tbl.name}: {len(per_star)} star(s) refit, {n_adopt} "
+                 f"adopted a region solution")
+    dash.log(f"regions: {tot_stars} star(s), {tot_fits} fit(s), {tot_adopt} "
+             f"adoptions in {_fmt_dur(time.time() - t0)}")
+
+
+def _link_through(src, dst):
+    """Carry an untouched table into the new out_root, so it is a complete,
+    plottable copy of the campaign. A hardlink when the filesystem allows
+    it (no second copy of the bytes), a plain copy otherwise."""
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
 
 
 def _fmt_dur(seconds):

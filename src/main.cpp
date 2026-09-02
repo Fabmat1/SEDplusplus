@@ -392,6 +392,7 @@ void run_star(Config cfg, GridPool& pool) {
   fitter.set_max_conf_restarts(cfg.max_conf_restarts);
   fitter.set_conf_tol(cfg.conf_tol);
   fitter.set_covar_errors(cfg.error_mode == "covar");
+  fitter.set_priors(cfg.priors);
   auto tfit0 = std::chrono::steady_clock::now();
   FitResults res = fitter.run(cfg.par, par_full, cfg.conf_level,
                               cfg.remove_outliers, true);
@@ -587,6 +588,16 @@ void run_star(Config cfg, GridPool& pool) {
                   phot.ra.value_or(0.0), phot.dec.value_or(0.0),
                   res.norm_chi_red, res.chisqr_red);
     header = buf;
+    // Only written when priors are configured, so runs without them keep
+    // byte-identical result files.
+    if (!cfg.priors.empty()) {
+      // dof alongside it: chisqr_reduced is photometric, so a caller that
+      // wants the total statistic the fit actually minimized needs the
+      // divisor to put prior_chi2 on the same scale.
+      std::snprintf(buf, sizeof buf, "# prior_chi2 = %.4f; dof = %d;\n",
+                    res.prior_chi2, fitter.n_data() - fitter.num_free_params());
+      header += buf;
+    }
     std::snprintf(buf, sizeof buf, "# nmag_good = %d; grid = %s;\n", nmag_good,
                   grid_short(griddirs[0]).c_str());
     header += buf;

@@ -98,6 +98,14 @@ void ModelGrid::set_subset(const std::vector<int>& idx) const {
 
 namespace {
 
+// One grid-axis path component ("/Z%.2f" etc). Negative zero is normalised
+// to +0: a fitter stepping a free axis down to exactly 0 can arrive at -0.0,
+// which compares equal to every 0 node (so the exact-node short-circuit
+// fires) but prints as "/Z-0.00" -- a directory no grid has.
+void fmt_dim(char* buf, size_t n, const char* fmt, double v) {
+  std::snprintf(buf, n, fmt, v == 0.0 ? 0.0 : v);
+}
+
 // Fritsch-Carlson node slope: weighted harmonic mean of the adjacent cell
 // secants, 0 at local extrema. Keeps the Hermite interpolant monotone within
 // each cell and bounded by its node values.
@@ -169,7 +177,7 @@ int expand_columns(const char* const* fmts, const double* values,
       if (values[i] == g) ++nmatch;
     if (nmatch == 1 || gp.size() == 1) {
       const double v = nmatch == 1 ? values[i] : gp[0];
-      std::snprintf(buf, sizeof buf, fmts[i], v);
+      fmt_dim(buf, sizeof buf, fmts[i], v);
       for (int c = 0; c < n; ++c) paths[c] += buf;
       continue;
     }
@@ -177,9 +185,9 @@ int expand_columns(const char* const* fmts, const double* values,
     const double w0 = (x - gp[1]) / (gp[0] - gp[1]);
     const double w1 = (x - gp[0]) / (gp[1] - gp[0]);
     for (int c = n - 1; c >= 0; --c) {
-      std::snprintf(buf, sizeof buf, fmts[i], gp[0]);
+      fmt_dim(buf, sizeof buf, fmts[i], gp[0]);
       std::string p0 = paths[c] + buf;
-      std::snprintf(buf, sizeof buf, fmts[i], gp[1]);
+      fmt_dim(buf, sizeof buf, fmts[i], gp[1]);
       paths[2 * c + 1] = paths[c] + buf;
       ws[2 * c + 1] = ws[c] * w1;
       paths[2 * c] = std::move(p0);
@@ -231,7 +239,7 @@ dvec ModelGrid::interpol_flux(const double* values, bool sub) const {
   char buf[64];
   dvec lev[4];
   for (int k = 0; k < tl.n; ++k) {
-    std::snprintf(buf, sizeof buf, kDimFmts[4], tl.xs[k]);
+    fmt_dim(buf, sizeof buf, kDimFmts[4], tl.xs[k]);
     dvec& y = lev[k];
     y.assign(m, 0.0);
     for (int c = 0; c < ncol; ++c) {
@@ -261,8 +269,10 @@ const dvec& ModelGrid::interpolate_sub(double T, double G, double X, double Z,
                                        double HE, size_t cache_capacity,
                                        std::uint64_t& generation) const {
   char key[256];
-  std::snprintf(key, sizeof key, "ATLAS12Z%.4fHE%.5fX%.4fG%.5fT%.2fc[1]", Z, HE,
-                X, G, T);
+  // +0 for -0 as in fmt_dim, so a -0.0 axis value shares the cache entry
+  std::snprintf(key, sizeof key, "ATLAS12Z%.4fHE%.5fX%.4fG%.5fT%.2fc[1]",
+                Z == 0.0 ? 0.0 : Z, HE == 0.0 ? 0.0 : HE, X == 0.0 ? 0.0 : X,
+                G == 0.0 ? 0.0 : G, T);
   auto it = interp_cache_sub_.find(key);
   if (it != interp_cache_sub_.end()) {
     lru_sub_.splice(lru_sub_.end(), lru_sub_, it->second.it);
@@ -353,7 +363,7 @@ void ModelGrid::mag_stencil(double T, double G, double X, double Z, double HE,
   out.corners.clear();
   char buf[64];
   for (int k = 0; k < tl.n; ++k) {
-    std::snprintf(buf, sizeof buf, kDimFmts[4], tl.xs[k]);
+    fmt_dim(buf, sizeof buf, kDimFmts[4], tl.xs[k]);
     for (int c = 0; c < ncol; ++c)
       out.corners.push_back({&mag_node(paths[c] + buf), ws[c]});
   }
@@ -363,8 +373,9 @@ const dvec& ModelGrid::interpolate(double T, double G, double X, double Z,
                                    double HE, size_t cache_capacity) const {
   char key[256];
   // same fixed-precision cache key as interpol_syn ("%s%sZ%.4fHE%.5fX%.4fG%.5fT%.2f" + "c[1]")
-  std::snprintf(key, sizeof key, "ATLAS12Z%.4fHE%.5fX%.4fG%.5fT%.2fc[1]", Z, HE,
-                X, G, T);
+  std::snprintf(key, sizeof key, "ATLAS12Z%.4fHE%.5fX%.4fG%.5fT%.2fc[1]",
+                Z == 0.0 ? 0.0 : Z, HE == 0.0 ? 0.0 : HE, X == 0.0 ? 0.0 : X,
+                G == 0.0 ? 0.0 : G, T);
   auto it = interp_cache_.find(key);
   if (it != interp_cache_.end()) {
     // move-to-back without reallocating the list node

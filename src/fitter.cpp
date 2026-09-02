@@ -23,6 +23,7 @@ struct MpfitCtx {
   const dvec* data;
   const dvec* err;
   const std::vector<int>* ind_n;
+  const std::vector<ResolvedPrior>* priors;
   dvec mags;  // scratch
 };
 
@@ -31,9 +32,17 @@ int mpfit_objective(int m, int n, double* p, double* fvec, double** /*dvec*/,
   MpfitCtx* ctx = static_cast<MpfitCtx*>(vctx);
   for (int j = 0; j < n; ++j) (*ctx->fullpar)[(*ctx->free_idx)[j]] = p[j];
   ctx->fun->evaluate(*ctx->fullpar, ctx->mags);
-  for (int k = 0; k < m; ++k) {
+  const int ndata = int(ctx->data->size());
+  for (int k = 0; k < ndata; ++k) {
     double model = ctx->mags[(*ctx->ind_n)[k]];
     fvec[k] = ((*ctx->data)[k] - model) / (*ctx->err)[k];
+  }
+  // Gaussian priors occupy the residuals past the photometry: mpfit's
+  // bestnorm is sum(fvec^2), so they enter the minimized statistic exactly
+  // like a data point and their curvature reaches the covariance matrix.
+  for (int k = ndata; k < m; ++k) {
+    const ResolvedPrior& pr = (*ctx->priors)[k - ndata];
+    fvec[k] = ((*ctx->fullpar)[pr.index] - pr.mu) * pr.inv_sigma;
   }
   return 0;
 }
@@ -169,13 +178,15 @@ double Fitter::fit_once() {
     ps.side = 0;
   }
 
-  MpfitCtx ctx{this, &fun_, &free_idx, &fullpar, &data_, &err_, &ind_n_, {}};
+  MpfitCtx ctx{this,     &fun_, &free_idx, &fullpar,
+               &data_,   &err_, &ind_n_,   &rp_,
+               {}};
   mp_config cfg = isis_mpfit_config();
   mp_result result{};
   xerror_.assign(nfree, 0.0);
   result.xerror = xerror_.data();
-  mpfit(mpfit_objective, int(data_.size()), nfree, p.data(), mppar.data(),
-        &cfg, &ctx, &result);
+  mpfit(mpfit_objective, int(data_.size() + rp_.size()), nfree, p.data(),
+        mppar.data(), &cfg, &ctx, &result);
   for (int j = 0; j < nfree; ++j) params[free_idx[j]].value = p[j];
   return result.bestnorm;
 }
@@ -188,6 +199,16 @@ double Fitter::statistic_at_current() {
   double s = 0.0;
   for (size_t k = 0; k < model.size(); ++k) {
     double r = (data_[k] - model[k]) / err_[k];
+    s += r * r;
+  }
+  return s + prior_chi2();
+}
+
+double Fitter::prior_chi2() const {
+  double s = 0.0;
+  const auto& params = fun_.params();
+  for (const ResolvedPrior& pr : rp_) {
+    double r = (params[pr.index].value - pr.mu) * pr.inv_sigma;
     s += r * r;
   }
   return s;
@@ -216,6 +237,44 @@ FitResults Fitter::run(const ParSet& par, const ParSet& par_full,
     try {
       fun_.set_par(par_full.name[i], par_full.value[i], par_full.freeze[i],
                    par_full.min[i], par_full.max[i]);
+    } catch (const std::exception& e) {
+      warn(e.what());
+    }
+  }
+
+  // ------- resolve the Gaussian priors against the parameter table
+  rp_.clear();
+  for (const PriorSpec& ps : priors_) {
+    int idx = fun_.index_of(ps.name);
+    if (idx < 0) {
+      warn("prior on unknown parameter '" + ps.name + "' ignored");
+      continue;
+    }
+    if (!(ps.sigma > 0.0) || !std::isfinite(ps.sigma) ||
+        !std::isfinite(ps.value)) {
+      warn("prior on '" + ps.name + "' needs a finite sigma > 0, ignored");
+      continue;
+    }
+    if (params[idx].freeze == 1)
+      warn("prior on frozen parameter '" + ps.name + "' has no effect");
+    rp_.push_back(ResolvedPrior{idx, ps.value, 1.0 / ps.sigma});
+  }
+  auto has_prior = [&](const std::string& nm) {
+    for (const ResolvedPrior& pr : rp_)
+      if (params[pr.index].name == nm) return true;
+    return false;
+  };
+  // A parameter that only a prior speaks for starts at the prior mean: the
+  // colour-based initial guesses below would otherwise ignore the very
+  // information the prior carries.
+  for (const ResolvedPrior& pr : rp_) {
+    const std::string& nm = params[pr.index].name;
+    bool given = false;
+    for (const auto& n : par.name) given = given || n == nm;
+    for (const auto& n : par_full.name) given = given || n == nm;
+    if (given) continue;
+    try {
+      fun_.set_par(nm, pr.mu);
     } catch (const std::exception& e) {
       warn(e.what());
     }
@@ -259,7 +318,7 @@ FitResults Fitter::run(const ParSet& par, const ParSet& par_full,
 
     int iE = fun_.index_of("E_44m55");
     if (!(params[iE].freeze == 1 || in_par("E_44m55", par_full) ||
-          in_par("E_44m55", par))) {
+          in_par("E_44m55", par) || has_prior("E_44m55"))) {
       dvec est;
       double mv;
       int nBmV = db.find("Johnson", "BmV");
@@ -288,7 +347,7 @@ FitResults Fitter::run(const ParSet& par, const ParSet& par_full,
       }
     }
     if (!(params[0].freeze == 1 || in_par("logtheta", par_full) ||
-          in_par("logtheta", par))) {
+          in_par("logtheta", par) || has_prior("logtheta"))) {
       dvec est;
       for (size_t k = 0; k < ind_m_.size(); ++k) {
         if (db.entries()[ind_n_[k]].type == "magnitude") {
@@ -567,13 +626,20 @@ FitResults Fitter::run(const ParSet& par, const ParSet& par_full,
 
   // ------- final statistics
   {
-    double s = statistic_at_current();
+    // Photometric only: the prior penalty is part of what was minimized, but
+    // chisqr_red is the goodness of fit TO THE DATA -- it is what
+    // norm_chi_red normalizes and what candidate solutions are ranked by, and
+    // mixing a prior term into it would make a well-fitted star look bad
+    // merely for sitting off its dust-map value. The penalty is reported
+    // separately as prior_chi2.
+    double s = statistic_at_current() - prior_chi2();
     if (len > nfree) chisqr_red = s / double(len - nfree);
   }
 
   // ------- assemble results
   FitResults r;
   r.chisqr_red = chisqr_red;
+  r.prior_chi2 = prior_chi2();
   r.norm_chi_red = norm_chi_red_;
   const double NaN = std::numeric_limits<double>::quiet_NaN();
   for (size_t i = 0; i < params.size(); ++i) {

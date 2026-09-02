@@ -18,6 +18,10 @@ struct Config {
 
   ParSet par;       // name/value/freeze
   ParSet par_full;  // name/value/freeze/min/max
+  // Gaussian priors on fit parameters: each adds a residual
+  // (value - mu)/sigma to the minimized statistic. Empty by default, so a
+  // config without a "priors" block behaves exactly as before.
+  std::vector<PriorSpec> priors;
 
   std::vector<std::string> griddirectories;
   std::vector<std::string> bpaths;
