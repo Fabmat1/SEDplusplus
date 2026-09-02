@@ -22,6 +22,10 @@ struct Config {
   // (value - mu)/sigma to the minimized statistic. Empty by default, so a
   // config without a "priors" block behaves exactly as before.
   std::vector<PriorSpec> priors;
+  // Dynamic ZAMS logg tethers: each keeps a free logg near the ZAMS value of
+  // the component's current Teff. Empty by default, so a config without a
+  // "zams_logg" block behaves exactly as before.
+  std::vector<ZamsLoggSpec> zams_logg;
 
   std::vector<std::string> griddirectories;
   std::vector<std::string> bpaths;

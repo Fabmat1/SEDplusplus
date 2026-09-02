@@ -116,6 +116,14 @@ int FitFunction::index_of(const std::string& name) const {
   return -1;
 }
 
+std::vector<int> FitFunction::indices_matching(
+    const std::string& pattern) const {
+  std::vector<int> out;
+  for (size_t i = 0; i < params_.size(); ++i)
+    if (name_match(pattern, params_[i].name)) out.push_back(int(i));
+  return out;
+}
+
 // The three overloads replicate ISIS do_set_par exactly: min/max/freeze (and
 // step/relstep) are applied first via Fit_set_param_control; the value is
 // assigned only when it lies inside the (possibly just-updated) [min,max]

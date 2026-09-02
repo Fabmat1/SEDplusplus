@@ -393,6 +393,7 @@ void run_star(Config cfg, GridPool& pool) {
   fitter.set_conf_tol(cfg.conf_tol);
   fitter.set_covar_errors(cfg.error_mode == "covar");
   fitter.set_priors(cfg.priors);
+  fitter.set_zams_logg(cfg.zams_logg);
   auto tfit0 = std::chrono::steady_clock::now();
   FitResults res = fitter.run(cfg.par, par_full, cfg.conf_level,
                               cfg.remove_outliers, true);
@@ -590,7 +591,7 @@ void run_star(Config cfg, GridPool& pool) {
     header = buf;
     // Only written when priors are configured, so runs without them keep
     // byte-identical result files.
-    if (!cfg.priors.empty()) {
+    if (!cfg.priors.empty() || !cfg.zams_logg.empty()) {
       // dof alongside it: chisqr_reduced is photometric, so a caller that
       // wants the total statistic the fit actually minimized needs the
       // divisor to put prior_chi2 on the same scale.

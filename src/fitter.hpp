@@ -58,6 +58,36 @@ struct ResolvedPrior {
   double inv_sigma;
 };
 
+// Dynamic ZAMS constraint on a surface gravity. Broadband colours carry
+// almost no gravity signal for cool stars, so a free logg wanders to a grid
+// edge; freezing it at the ZAMS value of the *initial* Teff instead throws
+// away the little signal there is and goes stale as soon as the fit moves
+// Teff. This is the middle course: logg stays free, and a residual
+// (logg - zams_logg(Teff))/sigma is appended to the vector mpfit minimizes,
+// with Teff read at every evaluation -- so the target follows the fit rather
+// than being fixed before it starts. sigma is how far the data are allowed to
+// pull logg off the ZAMS relation (dex); small sigma approaches a hard slave,
+// large sigma approaches a free parameter.
+struct ZamsLoggSpec {
+  std::string name;    // parameter name or glob, e.g. "c*_logg"
+  double sigma = 0.0;  // dex; <= 0 disables (the entry is ignored)
+};
+
+// A ZamsLoggSpec resolved against the fit function's parameter table: one
+// entry per matched, unfrozen logg parameter, paired with its own component's
+// Teff (c2_logg follows c2_teff, not c1_teff).
+struct ResolvedZams {
+  int i_logg;
+  int i_teff;
+  double inv_sigma;
+};
+
+// ZAMS surface gravity for an effective temperature, dex. Piecewise linear in
+// log10(Teff) through ZAMS M-R-Teff tables, flat outside 3000-40000 K. Kept
+// identical to zams_logg() in scripts/bulk_fit.py, which seeds the initial
+// value the fit starts from.
+double zams_logg(double teff);
+
 class Fitter {
  public:
   Fitter(FitFunction& fun, PhotometryTable& phot);
@@ -90,7 +120,11 @@ class Fitter {
   // run(); unknown names and sigma <= 0 are dropped with a warning). No
   // priors = the statistic is unchanged, bit for bit.
   void set_priors(const std::vector<PriorSpec>& p) { priors_ = p; }
-  // Prior penalty at the current parameter values.
+  // Dynamic ZAMS logg constraints (resolved in run() like the priors above).
+  // Empty = the statistic is unchanged, bit for bit.
+  void set_zams_logg(const std::vector<ZamsLoggSpec>& z) { zams_ = z; }
+  // Penalty term at the current parameter values: the Gaussian priors plus
+  // the ZAMS logg tethers. Zero when neither is configured.
   double prior_chi2() const;
   // Error estimation: false = ISIS conf-limit search (parity), true =
   // mpfit covariance errors scaled to the requested delta-chi^2 level
@@ -117,9 +151,12 @@ class Fitter {
   dvec data_, err_;           // observed magnitudes and total uncertainties
   double norm_chi_red_ = 0.0;
   std::vector<PriorSpec> priors_;
+  std::vector<ZamsLoggSpec> zams_;
   // the priors that resolved, rebuilt at the start of each run(); empty for
   // a run without priors, which is what keeps the statistic unchanged there.
   std::vector<ResolvedPrior> rp_;
+  // likewise for the ZAMS tethers; both penalties are reported as prior_chi2
+  std::vector<ResolvedZams> rz_;
   int max_conf_restarts_ = 1000;
   double conf_tol_ = 1e-3;
   bool covar_errors_ = false;

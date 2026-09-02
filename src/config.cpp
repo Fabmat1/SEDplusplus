@@ -63,6 +63,18 @@ Config Config::load(const std::string& json_path) {
       c.priors.push_back(PriorSpec{name[i], value[i], sigma[i]});
   }
 
+  // Optional dynamic ZAMS logg tethers: {"name": [...], "sigma": [...]}.
+  // Absent = no tether = the plain chi^2 statistic.
+  if (j.contains("zams_logg") && !j["zams_logg"].is_null()) {
+    const auto& z = j["zams_logg"];
+    auto name = z.at("name").get<std::vector<std::string>>();
+    auto sigma = z.at("sigma").get<std::vector<double>>();
+    if (sigma.size() != name.size())
+      throw std::runtime_error("zams_logg: inconsistent lengths");
+    for (size_t i = 0; i < name.size(); ++i)
+      c.zams_logg.push_back(ZamsLoggSpec{name[i], sigma[i]});
+  }
+
   c.griddirectories = j.at("griddirectories").get<std::vector<std::string>>();
   c.bpaths = j.value("bpaths", std::vector<std::string>{"./"});
 

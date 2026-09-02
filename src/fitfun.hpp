@@ -40,6 +40,10 @@ class FitFunction {
   const std::vector<Param>& params() const { return params_; }
 
   int index_of(const std::string& name) const;  // -1 if absent
+  // Every parameter whose name matches a glob pattern ('*' only), in table
+  // order; an exact name yields at most one index. Same matcher set_par uses,
+  // so "c*_logg" selects the same parameters here as in a par block.
+  std::vector<int> indices_matching(const std::string& pattern) const;
   // set_par equivalents; wildcard '*' in name supported. Throws on
   // out-of-range values like ISIS (caller catches and warns).
   void set_par(const std::string& name, double value);
