@@ -1,22 +1,14 @@
 #include "modelgrid.hpp"
 
-#include <sys/stat.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
 
 #include "fitsio_util.hpp"
+#include "gridio.hpp"
 
 namespace sed {
-
-namespace {
-bool file_exists(const std::string& p) {
-  struct stat st;
-  return stat(p.c_str(), &st) == 0;
-}
-}  // namespace
 
 std::vector<std::string> search_grid_dirs(
     const std::vector<std::string>& bpaths,
@@ -25,25 +17,26 @@ std::vector<std::string> search_grid_dirs(
     if (dir.empty() || dir.back() != '/') dir += "/";
     for (auto bp : bpaths) {
       if (!bp.empty() && bp.back() != '/') bp += "/";
-      if (file_exists(bp + dir + sfile)) {
+      if (grid_path_exists(bp + dir + sfile)) {
         dir = bp + dir;
         break;
       }
     }
-    if (!file_exists(dir + sfile))
+    if (!grid_path_exists(dir + sfile))
       throw std::runtime_error("Requested grid " + dir + " does not exist!");
   }
   return griddirectories;
 }
 
 ModelGrid::ModelGrid(const std::string& location) : location_(location) {
-  const std::string gridfits = location_ + "grid.fits";
+  const std::string gridfits = localize_grid_path(location_ + "grid.fits");
   cov_.t = fits_read_double_column(gridfits + "[Grid]", "t");
   cov_.g = fits_read_double_column(gridfits + "[Grid]", "g");
   cov_.x = fits_read_double_column(gridfits + "[Grid]", "x");
   cov_.z = fits_read_double_column(gridfits + "[Grid]", "z");
   cov_.HHE = fits_read_double_column(gridfits + "[Grid]", "HHE");
-  lambda_ = fits_read_double_column(location_ + "ATLAS12/lambda.fits[1]", "l");
+  lambda_ = fits_read_double_column(
+      localize_grid_path(location_ + "ATLAS12/lambda.fits") + "[1]", "l");
 }
 
 void enclosing_gridpoints(double x, const dvec& arr, dvec& out) {
@@ -67,7 +60,8 @@ void enclosing_gridpoints(double x, const dvec& arr, dvec& out) {
 const dvec& ModelGrid::node_flux(const std::string& relpath) const {
   auto it = nodes_.find(relpath);
   if (it != nodes_.end()) return it->second;
-  dvec f = fits_read_double_column(location_ + relpath + ".fits[1]", "c");
+  dvec f = fits_read_double_column(
+      localize_grid_path(location_ + relpath + ".fits") + "[1]", "c");
   return nodes_.emplace(relpath, std::move(f)).first->second;
 }
 
@@ -237,6 +231,19 @@ dvec ModelGrid::interpol_flux(const double* values, bool sub) const {
   // values equal the full-path values gathered onto subset_)
   const size_t m = sub ? subset_.size() : lambda_.size();
   char buf[64];
+  if (is_remote_path(location_)) {
+    // fetch the whole stencil in one batch rather than a file at a time
+    std::vector<std::string> need;
+    for (int k = 0; k < tl.n; ++k) {
+      fmt_dim(buf, sizeof buf, kDimFmts[4], tl.xs[k]);
+      for (int c = 0; c < ncol; ++c) {
+        const std::string p = paths[c] + buf;
+        if (!nodes_.count(p) && !(sub && nodes_sub_.count(p)))
+          need.push_back(location_ + p + ".fits");
+      }
+    }
+    localize_grid_paths(need);
+  }
   dvec lev[4];
   for (int k = 0; k < tl.n; ++k) {
     fmt_dim(buf, sizeof buf, kDimFmts[4], tl.xs[k]);
@@ -302,10 +309,10 @@ bool ModelGrid::mag_available(std::uint64_t filters_hash) const {
   mag_state_ = -1;
   mag_hash_ = filters_hash;
   const std::string mdir = location_ + "mag/";
-  if (!file_exists(mdir + "manifest.txt")) return false;
+  if (!grid_path_exists(mdir + "manifest.txt")) return false;
   int ver = 0;
   std::uint64_t h = 0;
-  if (!read_mag_manifest(mdir + "manifest.txt", ver, h) ||
+  if (!read_mag_manifest(localize_grid_path(mdir + "manifest.txt"), ver, h) ||
       ver != MAG_GRID_VERSION || h != filters_hash) {
     std::fprintf(stderr,
                  "Warning: %smanifest.txt is stale (rerun sedfit --premag); "
@@ -314,7 +321,7 @@ bool ModelGrid::mag_available(std::uint64_t filters_hash) const {
     return false;
   }
   try {
-    mag_bands_ = read_mag_bands(mdir + "bands.fits");
+    mag_bands_ = read_mag_bands(localize_grid_path(mdir + "bands.fits"));
   } catch (const std::exception& e) {
     std::fprintf(stderr, "Warning: %s -- using the flux path\n", e.what());
     return false;
@@ -327,7 +334,8 @@ bool ModelGrid::mag_available(std::uint64_t filters_hash) const {
 const MagNodeData& ModelGrid::mag_node(const std::string& relpath) const {
   auto it = mag_nodes_.find(relpath);
   if (it != mag_nodes_.end()) return it->second;
-  const std::string p = location_ + relpath + ".fits[1]";
+  const std::string p =
+      localize_grid_path(location_ + relpath + ".fits") + "[1]";
   MagNodeData d;
   d.I0 = fits_read_double_column(p, "I0");
   d.K = fits_read_double_column(p, "K");
@@ -362,6 +370,16 @@ void ModelGrid::mag_stencil(double T, double G, double X, double Z, double HE,
   out.ncol = ncol;
   out.corners.clear();
   char buf[64];
+  if (is_remote_path(location_)) {
+    std::vector<std::string> need;
+    for (int k = 0; k < tl.n; ++k) {
+      fmt_dim(buf, sizeof buf, kDimFmts[4], tl.xs[k]);
+      for (int c = 0; c < ncol; ++c)
+        if (!mag_nodes_.count(paths[c] + buf))
+          need.push_back(location_ + paths[c] + buf + ".fits");
+    }
+    localize_grid_paths(need);
+  }
   for (int k = 0; k < tl.n; ++k) {
     fmt_dim(buf, sizeof buf, kDimFmts[4], tl.xs[k]);
     for (int c = 0; c < ncol; ++c)

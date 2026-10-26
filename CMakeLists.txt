@@ -29,6 +29,7 @@ add_executable(sedfit
   src/extinction.cpp
   src/maggrid.cpp
   src/modelgrid.cpp
+  src/gridio.cpp
   src/fitsio_util.cpp
   src/fitfun.cpp
   src/fitter.cpp
