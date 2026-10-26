@@ -20,7 +20,9 @@ from astropy.io import fits
 
 import matplotlib
 
-matplotlib.use("Agg")
+if "matplotlib.pyplot" not in sys.modules:
+    # rendering to a file; an interactive importer keeps its own backend
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 EXPONENT = 3
@@ -108,16 +110,46 @@ def decode(col):
     return np.array([v.decode() if isinstance(v, bytes) else v for v in col])
 
 
-def main():
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
-    infile, outfile = sys.argv[1], sys.argv[2]
+RC = {   # print styling, applied only to this figure
+    "font.family": "serif", "mathtext.fontset": "stix",
+    "font.size": 9, "pdf.fonttype": 42,
+}
 
+
+def _lock_rc(fig, rc):
+    """Draw `fig` under `rc` for good.
+
+    rcParams are global and are read again at every draw (mathtext fonts,
+    tick labels created by the locator), so a figure built inside an
+    rc_context would lose its styling when something else -- the caller's
+    own interactive session -- draws it later. Wrapping the entry points
+    keeps the styling with the figure instead of leaking it into the
+    process."""
+    def wrap(f):
+        def call(*a, **kw):
+            with plt.rc_context(rc):
+                return f(*a, **kw)
+        return call
+
+    # draw for a window, savefig for a file (its bbox_inches="tight" pass
+    # measures mathtext, which is another draw-time rcParams lookup)
+    fig.draw = wrap(fig.draw)
+    fig.savefig = wrap(fig.savefig)
+
+
+def build_figure(infile, figscale=1.0):
+    """Build the SED figure from `infile` (SED_results.fits) and return it.
+
+    `figscale` enlarges the canvas: the interactive viewer of bulk_plot --debug
+    wants a bigger window than the 15x10 cm print figure. Raises ValueError
+    when the file lacks the extensions sedfit writes with write_fits and
+    write_model."""
     with fits.open(infile) as hdul:
         names = [h.name.upper() for h in hdul]
         if "SPECTRUM_FIT" not in names or "FILTERS" not in names:
-            sys.exit("plot_sed.py: %s lacks spectrum_fit/filters extensions "
-                     "(run sedfit with write_fits and write_model)" % infile)
+            raise ValueError("%s lacks spectrum_fit/filters extensions "
+                             "(run sedfit with write_fits and write_model)"
+                             % infile)
         spec = hdul["SPECTRUM_FIT"].data
         filt = hdul["FILTERS"].data
         comp_cols = [c for c in spec.columns.names if c.startswith("f_c")]
@@ -154,108 +186,117 @@ def main():
     pad = 0.1 * (ymax - ymin)
     ymin, ymax = ymin - pad, ymax + pad
 
-    plt.rcParams.update({
-        "font.family": "serif", "mathtext.fontset": "stix",
-        "font.size": 9, "pdf.fonttype": 42,
-    })
     have_cols = cols is not None and len(cols) > 0
-    fig = plt.figure(figsize=(15 / 2.54 * (1.18 if have_cols else 1.0),
-                              10 / 2.54))
-    # main 0.85w x 0.75h, residual 0.85w x 0.25h, side 0.14w x 1.0h
-    gs = fig.add_gridspec(2, 2 if have_cols else 1, height_ratios=[3, 1],
-                          width_ratios=[0.85, 0.15] if have_cols else [1],
-                          hspace=0.0, wspace=0.05)
-    ax = fig.add_subplot(gs[0, 0])
-    axr = fig.add_subplot(gs[1, 0], sharex=ax)
+    with plt.rc_context(RC):
+        fig = plt.figure(figsize=(15 / 2.54 * (1.18 if have_cols else 1.0)
+                                  * figscale, 10 / 2.54 * figscale))
+        # main 0.85w x 0.75h, residual 0.85w x 0.25h, side 0.14w x 1.0h
+        gs = fig.add_gridspec(2, 2 if have_cols else 1, height_ratios=[3, 1],
+                              width_ratios=[0.85, 0.15] if have_cols else [1],
+                              hspace=0.0, wspace=0.05)
+        ax = fig.add_subplot(gs[0, 0])
+        axr = fig.add_subplot(gs[1, 0], sharex=ax)
 
-    ax.set_xscale("log")
-    ax.set_xlim(XMIN, XMAX)
-    ax.set_ylim(ymin, ymax)
-    ax.plot(lm, fm, color=XFIG_COLORS["gray"], lw=0.6, zorder=2)
-    # per-component curves (photometry.sl:1429-1455): c1 skyblue, c2 pink3
-    for i, c in enumerate(comp_cols):
-        fc = np.asarray(spec[c], float)[win] * lm ** EXPONENT / scale
-        ax.plot(lm, fc, color=XFIG_COLORS["skyblue" if i == 0 else "pink3"],
-                lw=0.6, zorder=1.9)
-    if iue is not None:
-        ax.plot(np.asarray(iue["wavelength"], float),
-                np.asarray(iue["flux"], float) *
-                np.asarray(iue["wavelength"], float) ** EXPONENT / scale,
-                color=XFIG_COLORS["violet"], lw=0.5, zorder=2.1)
+        ax.set_xscale("log")
+        ax.set_xlim(XMIN, XMAX)
+        ax.set_ylim(ymin, ymax)
+        ax.plot(lm, fm, color=XFIG_COLORS["gray"], lw=0.6, zorder=2)
+        # per-component curves (photometry.sl:1429-1455): c1 skyblue, c2 pink3
+        for i, c in enumerate(comp_cols):
+            fc = np.asarray(spec[c], float)[win] * lm ** EXPONENT / scale
+            ax.plot(lm, fc, color=XFIG_COLORS["skyblue" if i == 0 else "pink3"],
+                    lw=0.6, zorder=1.9)
+        if iue is not None:
+            ax.plot(np.asarray(iue["wavelength"], float),
+                    np.asarray(iue["flux"], float) *
+                    np.asarray(iue["wavelength"], float) ** EXPONENT / scale,
+                    color=XFIG_COLORS["violet"], lw=0.5, zorder=2.1)
 
-    for i in range(len(lam)):
-        cname, rel_y = style_for(systems[i])
-        c = XFIG_COLORS[cname]
-        ax.plot([lam[i]], [flux[i]], marker="x", ms=3.5, mew=0.9, color=c,
-                ls="none", zorder=4)
-        ax.plot([lam[i], lam[i]], [flux_lo[i], flux_hi[i]], color=c, lw=0.8,
-                zorder=3)
-        # filter width at tenth maximum, dashed (filter_width qualifier)
-        ax.plot([lam_lo[i], lam_hi[i]], [flux[i], flux[i]], color=c, lw=1.0,
-                ls=(0, (5, 3)), zorder=3)
-        label = pretty_passband(systems[i], passbands[i])
-        if rel_y <= 0 and flux_hi[i] <= ymax:
-            ax.annotate(label, (lam[i], flux_hi[i]), xytext=(0, 2),
-                        textcoords="offset points", ha="center", va="bottom",
-                        color=c, fontsize=7.5, zorder=5)
-        elif flux_lo[i] >= ymin:
-            ax.annotate(label, (lam[i], flux_lo[i]), xytext=(0, -2),
-                        textcoords="offset points", ha="center", va="top",
-                        color=c, fontsize=7.5, zorder=5)
-    exp_txt = "" if factor == 0 else r"10^{%d}\," % int(factor)
-    ax.set_ylabel(r"$f\lambda^{%d}$ ($%s$erg cm$^{-2}$ s$^{-1}$ Å$^{%d}$)"
-                  % (EXPONENT, exp_txt, EXPONENT - 1))
-    plt.setp(ax.get_xticklabels(), visible=False)
-    ax.tick_params(which="both", direction="in", top=True, right=True)
+        for i in range(len(lam)):
+            cname, rel_y = style_for(systems[i])
+            c = XFIG_COLORS[cname]
+            ax.plot([lam[i]], [flux[i]], marker="x", ms=3.5, mew=0.9, color=c,
+                    ls="none", zorder=4)
+            ax.plot([lam[i], lam[i]], [flux_lo[i], flux_hi[i]], color=c, lw=0.8,
+                    zorder=3)
+            # filter width at tenth maximum, dashed (filter_width qualifier)
+            ax.plot([lam_lo[i], lam_hi[i]], [flux[i], flux[i]], color=c, lw=1.0,
+                    ls=(0, (5, 3)), zorder=3)
+            label = pretty_passband(systems[i], passbands[i])
+            if rel_y <= 0 and flux_hi[i] <= ymax:
+                ax.annotate(label, (lam[i], flux_hi[i]), xytext=(0, 2),
+                            textcoords="offset points", ha="center", va="bottom",
+                            color=c, fontsize=7.5, zorder=5)
+            elif flux_lo[i] >= ymin:
+                ax.annotate(label, (lam[i], flux_lo[i]), xytext=(0, -2),
+                            textcoords="offset points", ha="center", va="top",
+                            color=c, fontsize=7.5, zorder=5)
+        exp_txt = "" if factor == 0 else r"10^{%d}\," % int(factor)
+        ax.set_ylabel(r"$f\lambda^{%d}$ ($%s$erg cm$^{-2}$ s$^{-1}$ Å$^{%d}$)"
+                      % (EXPONENT, exp_txt, EXPONENT - 1))
+        plt.setp(ax.get_xticklabels(), visible=False)
+        ax.tick_params(which="both", direction="in", top=True, right=True)
 
-    # chi_magnitude pane (xfig_photometry.sl:976-1046)
-    cmax = max(chi.max() + 0.5, 2.25)
-    cmin = min(chi.min() - 0.5, -2.25)
-    cpad = 0.04 * (cmax - cmin)
-    axr.set_ylim(cmin - cpad, cmax + cpad)
-    axr.axhline(0, color="#808080", lw=0.7, ls=(0, (5, 3)), zorder=1)
-    axr.axhline(1, color="#808080", lw=0.7, ls=(0, (1, 2)), zorder=1)
-    axr.axhline(-1, color="#808080", lw=0.7, ls=(0, (1, 2)), zorder=1)
-    for i in range(len(lam)):
-        cname, _ = style_for(systems[i])
-        axr.plot([lam[i]], [chi[i]], marker="x", ms=3.5, mew=0.9,
-                 color=XFIG_COLORS[cname], ls="none", zorder=3)
-    axr.set_xlabel(r"$\lambda$ (Å)")
-    axr.set_ylabel(r"$\chi_{\mathrm{magnitude}}$")
-    axr.tick_params(which="both", direction="in", top=True, right=True)
-    ticks = [t for t in (1500, 2000, 3000, 5000, 8000, 12000, 20000, 30000,
-                         50000) if XMIN <= t <= XMAX]
-    axr.set_xticks(ticks)
-    axr.set_xticklabels(["%d" % t for t in ticks])
-    axr.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-
-    # chi_colour side pane (xfig_photometry.sl:1050-1122)
-    if have_cols:
-        axs = fig.add_subplot(gs[:, 1])
-        cchi = np.asarray(cols["diff"], float) / np.asarray(cols["diff_err"],
-                                                            float)
-        csys = decode(cols["system"])
-        cpass = decode(cols["passband"])
-        n = len(cchi)
-        xhi = max(cchi.max() + 0.5, 2.25)
-        xlo = min(cchi.min() - 0.5, -2.25)
-        xpad = 0.04 * (xhi - xlo)
-        axs.set_xlim(xlo - xpad, xhi + xpad)
-        axs.set_ylim(0, n + 1)
-        axs.axvline(0, color="#808080", lw=0.7, ls=(0, (5, 3)), zorder=1)
-        axs.axvline(1, color="#808080", lw=0.7, ls=(0, (1, 2)), zorder=1)
-        axs.axvline(-1, color="#808080", lw=0.7, ls=(0, (1, 2)), zorder=1)
-        for i in range(n):
-            cname, _ = style_for(csys[i])
-            axs.plot([cchi[i]], [i + 1], marker="x", ms=3.5, mew=0.9,
+        # chi_magnitude pane (xfig_photometry.sl:976-1046)
+        cmax = max(chi.max() + 0.5, 2.25)
+        cmin = min(chi.min() - 0.5, -2.25)
+        cpad = 0.04 * (cmax - cmin)
+        axr.set_ylim(cmin - cpad, cmax + cpad)
+        axr.axhline(0, color="#808080", lw=0.7, ls=(0, (5, 3)), zorder=1)
+        axr.axhline(1, color="#808080", lw=0.7, ls=(0, (1, 2)), zorder=1)
+        axr.axhline(-1, color="#808080", lw=0.7, ls=(0, (1, 2)), zorder=1)
+        for i in range(len(lam)):
+            cname, _ = style_for(systems[i])
+            axr.plot([lam[i]], [chi[i]], marker="x", ms=3.5, mew=0.9,
                      color=XFIG_COLORS[cname], ls="none", zorder=3)
-        axs.set_yticks(range(1, n + 1))
-        axs.set_yticklabels([pretty_passband(csys[i], cpass[i])
-                             for i in range(n)])
-        axs.yaxis.tick_right()
-        axs.set_xlabel(r"$\chi_{\mathrm{color}}$")
-        axs.tick_params(which="both", direction="in", top=True)
+        axr.set_xlabel(r"$\lambda$ (Å)")
+        axr.set_ylabel(r"$\chi_{\mathrm{magnitude}}$")
+        axr.tick_params(which="both", direction="in", top=True, right=True)
+        ticks = [t for t in (1500, 2000, 3000, 5000, 8000, 12000, 20000, 30000,
+                             50000) if XMIN <= t <= XMAX]
+        axr.set_xticks(ticks)
+        axr.set_xticklabels(["%d" % t for t in ticks])
+        axr.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
 
+        # chi_colour side pane (xfig_photometry.sl:1050-1122)
+        if have_cols:
+            axs = fig.add_subplot(gs[:, 1])
+            cchi = np.asarray(cols["diff"], float) / np.asarray(cols["diff_err"],
+                                                                float)
+            csys = decode(cols["system"])
+            cpass = decode(cols["passband"])
+            n = len(cchi)
+            xhi = max(cchi.max() + 0.5, 2.25)
+            xlo = min(cchi.min() - 0.5, -2.25)
+            xpad = 0.04 * (xhi - xlo)
+            axs.set_xlim(xlo - xpad, xhi + xpad)
+            axs.set_ylim(0, n + 1)
+            axs.axvline(0, color="#808080", lw=0.7, ls=(0, (5, 3)), zorder=1)
+            axs.axvline(1, color="#808080", lw=0.7, ls=(0, (1, 2)), zorder=1)
+            axs.axvline(-1, color="#808080", lw=0.7, ls=(0, (1, 2)), zorder=1)
+            for i in range(n):
+                cname, _ = style_for(csys[i])
+                axs.plot([cchi[i]], [i + 1], marker="x", ms=3.5, mew=0.9,
+                         color=XFIG_COLORS[cname], ls="none", zorder=3)
+            axs.set_yticks(range(1, n + 1))
+            axs.set_yticklabels([pretty_passband(csys[i], cpass[i])
+                                 for i in range(n)])
+            axs.yaxis.tick_right()
+            axs.set_xlabel(r"$\chi_{\mathrm{color}}$")
+            axs.tick_params(which="both", direction="in", top=True)
+
+    _lock_rc(fig, RC)
+    return fig
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    infile, outfile = sys.argv[1], sys.argv[2]
+    try:
+        fig = build_figure(infile)
+    except ValueError as e:
+        sys.exit("plot_sed.py: %s" % e)
     fig.savefig(outfile, bbox_inches="tight")
     print("- wrote %s" % outfile)
 

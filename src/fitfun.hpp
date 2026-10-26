@@ -40,6 +40,10 @@ class FitFunction {
   const std::vector<Param>& params() const { return params_; }
 
   int index_of(const std::string& name) const;  // -1 if absent
+  // Every parameter whose name matches a glob pattern ('*' only), in table
+  // order; an exact name yields at most one index. Same matcher set_par uses,
+  // so "c*_logg" selects the same parameters here as in a par block.
+  std::vector<int> indices_matching(const std::string& pattern) const;
   // set_par equivalents; wildcard '*' in name supported. Throws on
   // out-of-range values like ISIS (caller catches and warns).
   void set_par(const std::string& name, double value);
@@ -141,12 +145,12 @@ class FitFunction {
   std::uint64_t filters_hash_ = 0;
   bool mag_active_ = false;
   struct MagRow {
-    int row;     // db entry
-    int band;    // index into the grid's mag band table
-    bool hbeta;  // skip the AB reference constant
+    int row;                // db entry
+    std::vector<int> band;  // index into each component grid's mag band table
+    bool hbeta;             // skip the AB reference constant
   };
   std::vector<MagRow> mag_rows_;
-  mutable std::vector<ModelGrid::MagCorner> mag_corners_;
+  mutable std::vector<ModelGrid::MagStencil> mag_stencils_;  // per component
   // per-component interpolation of grid lambda -> l_uni (for multi-grid)
   struct Resample {
     std::vector<int> j0, j1;

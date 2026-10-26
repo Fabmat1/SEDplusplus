@@ -14,8 +14,10 @@
 // accurate to O((beta*E)^3 * skewness) for broad ones (sub-mmag at E <~ 0.3,
 // ~0.01 mag for the broadest bands at E ~ 1). Because band integration is
 // linear in flux, interpolating I(E, R) across nodes with the flux path's
-// multilinear weights is exactly equivalent to integrating the interpolated
-// spectrum under this expansion.
+// scheme (multilinear over Z/HE/X/G, then pchip4 along Teff on the blended
+// per-level intensities) matches integrating the interpolated spectrum under
+// this expansion up to the pchip slope limiter, which acts on band-integrated
+// values here but per wavelength on the flux path.
 //
 // The grid depends only on the filter curves (+ analytic boxes named in the
 // band table) and the node fluxes: zero-point offsets are applied at fit
@@ -34,7 +36,9 @@ namespace sed {
 // AB reference constant, same value as synthmag.cpp (Stroemgren Hbeta bands
 // skip it).
 constexpr double MAG_AB_REF = -2.407948242680184;
-constexpr int MAG_GRID_VERSION = 1;
+// version 2: node-outlier repair along Teff (leave-one-out PCHIP
+// cross-validation per band and column; see premag_main)
+constexpr int MAG_GRID_VERSION = 2;
 
 struct MagBandInfo {
   std::string system, passband;

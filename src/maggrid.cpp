@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -14,6 +15,7 @@
 
 #include "extinction.hpp"
 #include "fitsio_util.hpp"
+#include "modelgrid.hpp"
 #include "passbands.hpp"
 #include "synthmag.hpp"
 
@@ -40,6 +42,119 @@ std::string mag_dir(const std::string& griddir) {
   std::string g = griddir;
   if (g.empty() || g.back() != '/') g += '/';
   return g + "mag/";
+}
+
+// ---- Teff-node outlier repair (leave-one-out PCHIP cross-validation) ----
+//
+// Individual grid nodes can carry mmag-level photometric anomalies (model-
+// atmosphere convergence / preprocessing noise). Linear interpolation smeared
+// them; PCHIP preserves them as smooth wiggles in color-Teff space, which act
+// as secondary chi^2 minima and collect fitted stars into blobs near the bad
+// node. Detect them per column (fixed Z/HE/X/G, MAG vs Teff): predict each
+// interior node from its 4 surrounding nodes with the same pchip4 the fit
+// uses, take the median absolute deviation of the per-band residuals (median-
+// centered, so a genuine spectral feature moving all bands together does not
+// trigger), and iteratively replace the worst node while it stands out from
+// the local score baseline. Repaired values replace I0/MAG (via mag space)
+// and the extinction moments (interpolated directly).
+
+struct NodeData {
+  double T = 0.0;
+  int idx = -1;  // index into the premag node list
+  dvec I0, K, S, V00, V01, V11, MAG;
+};
+
+// Leave-one-out pchip4 prediction of y(t[i]) from nodes i-2, i-1, i+1, i+2.
+// NaN when any stencil value is missing or i is too close to the edge.
+double loo_predict(const std::vector<NodeData>& col, int i,
+                   const dvec NodeData::*field, size_t j) {
+  const int n = int(col.size());
+  if (i < 2 || i > n - 3) return std::numeric_limits<double>::quiet_NaN();
+  double xs[4], ys[4];
+  const int src[4] = {i - 2, i - 1, i + 1, i + 2};
+  for (int k = 0; k < 4; ++k) {
+    xs[k] = col[src[k]].T;
+    ys[k] = (col[src[k]].*field)[j];
+    if (!std::isfinite(ys[k]))
+      return std::numeric_limits<double>::quiet_NaN();
+  }
+  return pchip4(xs, ys, 4, /*cell=*/1, col[i].T);
+}
+
+double median_of(dvec v) {
+  if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
+  std::sort(v.begin(), v.end());
+  const size_t n = v.size();
+  return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+// Median-centered median absolute LOO residual of node i across bands
+// (mag). NaN when fewer than 8 bands have a full stencil.
+double node_score(const std::vector<NodeData>& col, int i) {
+  dvec r;
+  for (size_t j = 0; j < col[i].MAG.size(); ++j) {
+    const double pred = loo_predict(col, i, &NodeData::MAG, j);
+    if (std::isfinite(pred) && std::isfinite(col[i].MAG[j]))
+      r.push_back(pred - col[i].MAG[j]);
+  }
+  if (r.size() < 8) return std::numeric_limits<double>::quiet_NaN();
+  const double c = median_of(r);
+  for (double& x : r) x = std::fabs(x - c);
+  return median_of(r);
+}
+
+// One column's repair loop; returns (T, score-mag) of the repaired nodes.
+std::vector<std::pair<double, double>> repair_column(
+    std::vector<NodeData>& col, const std::vector<bool>& hbeta_mask,
+    size_t nb) {
+  constexpr double SCORE_FLOOR = 1.0e-3;  // 1 mmag
+  constexpr double SCORE_RATIO = 3.0;     // vs local score baseline
+  const int nT = int(col.size());
+  std::vector<std::pair<double, double>> repaired;
+  const int max_repairs = std::max(2, nT / 6);
+  for (int iter = 0; iter < max_repairs; ++iter) {
+    dvec score(nT);
+    for (int i = 0; i < nT; ++i) score[i] = node_score(col, i);
+    int best = -1;
+    for (int i = 2; i <= nT - 3; ++i) {
+      if (!(score[i] > SCORE_FLOOR)) continue;
+      dvec base;
+      for (int k = 2; k <= nT - 3; ++k)
+        if (std::abs(k - i) >= 2 && std::abs(k - i) <= 5 &&
+            std::isfinite(score[k]))
+          base.push_back(score[k]);
+      if (base.size() < 3) continue;
+      if (score[i] < SCORE_RATIO * median_of(base)) continue;
+      // a bad node inflates its neighbors' scores too: only repair the
+      // locally-worst node so the true offender goes first
+      const double n_lo = i - 1 >= 2 && std::isfinite(score[i - 1])
+                              ? score[i - 1] : 0.0;
+      const double n_hi = i + 1 <= nT - 3 && std::isfinite(score[i + 1])
+                              ? score[i + 1] : 0.0;
+      if (score[i] < n_lo || score[i] < n_hi) continue;
+      if (best < 0 || score[i] > score[best]) best = i;
+    }
+    if (best < 0) break;
+    NodeData& nd = col[best];
+    for (size_t j = 0; j < nb; ++j) {
+      const double mpred = loo_predict(col, best, &NodeData::MAG, j);
+      if (std::isfinite(mpred) && std::isfinite(nd.MAG[j])) {
+        nd.MAG[j] = mpred;
+        nd.I0[j] = std::pow(
+            10.0, -0.4 * (mpred - (hbeta_mask[j] ? 0.0 : MAG_AB_REF)));
+      }
+      for (auto field : {&NodeData::K, &NodeData::S, &NodeData::V00,
+                         &NodeData::V01, &NodeData::V11}) {
+        const double pred = loo_predict(col, best, field, j);
+        if (std::isfinite(pred) && std::isfinite((nd.*field)[j]))
+          (nd.*field)[j] = pred;
+      }
+      nd.V00[j] = std::max(0.0, nd.V00[j]);
+      nd.V11[j] = std::max(0.0, nd.V11[j]);
+    }
+    repaired.emplace_back(nd.T, score[best]);
+  }
+  return repaired;
 }
 
 }  // namespace
@@ -223,14 +338,26 @@ int premag_main(int argc, char** argv) {
                 csum > 0 ? clsum / csum : 0.0};
   }
 
-  // node list from the actual files (grids can be ragged)
+  // node list from the actual files (grids can be ragged).
+  //
+  // Some grids symlink a node to an identical neighbour (synthe does this
+  // for 22 of its nodes). The mag mirror must key on the link's OWN path,
+  // because that is the path the fit looks up -- so relative paths are
+  // taken lexically (fs::relative resolves symlinks and would file the
+  // node under its target, overwriting a real node and leaving the link's
+  // path with no mag file at all).
   std::vector<std::string> nodes;  // relpath below ATLAS12/, without .fits
   {
     const fs::path root = fs::path(griddir) / "ATLAS12";
-    for (const auto& e : fs::recursive_directory_iterator(root)) {
-      if (!e.is_regular_file() || e.path().extension() != ".fits") continue;
-      if (e.path().filename() == "lambda.fits") continue;
-      std::string rel = fs::relative(e.path(), root).string();
+    for (auto e = fs::recursive_directory_iterator(
+             root, fs::directory_options::follow_directory_symlink);
+         e != fs::recursive_directory_iterator(); ++e) {
+      // is_regular_file() follows the link, which is what we want: a
+      // symlinked node is a node, it just carries a duplicate of the
+      // target's flux.
+      if (!e->is_regular_file() || e->path().extension() != ".fits") continue;
+      if (e->path().filename() == "lambda.fits") continue;
+      std::string rel = e->path().lexically_relative(root).string();
       nodes.push_back(rel.substr(0, rel.size() - 5));
     }
     std::sort(nodes.begin(), nodes.end());
@@ -262,16 +389,32 @@ int premag_main(int argc, char** argv) {
     w.close();
   }
 
-  // nodes
+  // nodes: band-integrate every node, grouped into Teff columns (all nodes
+  // sharing the Z/HE/X/G directory) for the outlier repair below
   const double NaN = std::numeric_limits<double>::quiet_NaN();
-  dvec I0(nb), K(nb), S(nb), V00(nb), V01(nb), V11(nb), MAG(nb), LEFF(nb);
-  for (size_t j = 0; j < nb; ++j) LEFF[j] = bands[j].leff;
+  dvec LEFF(nb);
+  std::vector<bool> hbeta(nb);
+  for (size_t j = 0; j < nb; ++j) {
+    LEFF[j] = bands[j].leff;
+    hbeta[j] = bands[j].hbeta;
+  }
+  std::map<std::string, std::vector<NodeData>> columns;
   int done = 0;
-  for (const std::string& rel : nodes) {
+  for (size_t ni = 0; ni < nodes.size(); ++ni) {
+    const std::string& rel = nodes[ni];
     dvec f = fits_read_double_column(griddir + "ATLAS12/" + rel + ".fits[1]",
                                      "c");
     if (f.size() != lambda.size())
       throw std::runtime_error("flux/lambda size mismatch in " + rel);
+    NodeData nd;
+    nd.idx = int(ni);
+    nd.I0.resize(nb);
+    nd.K.resize(nb);
+    nd.S.resize(nb);
+    nd.V00.resize(nb);
+    nd.V01.resize(nb);
+    nd.V11.resize(nb);
+    nd.MAG.resize(nb);
     for (size_t j = 0; j < nb; ++j) {
       const BandW& w = bw[j];
       double i0 = 0, mk = 0, ms = 0, mkk = 0, mks = 0, mss = 0;
@@ -285,33 +428,66 @@ int premag_main(int argc, char** argv) {
         mss += w.css[k] * fv;
       }
       if (!(i0 > 0) || !std::isfinite(i0)) {
-        I0[j] = K[j] = S[j] = V00[j] = V01[j] = V11[j] = MAG[j] = NaN;
+        nd.I0[j] = nd.K[j] = nd.S[j] = nd.V00[j] = nd.V01[j] = nd.V11[j] =
+            nd.MAG[j] = NaN;
         continue;
       }
       const double kb = mk / i0, sb = ms / i0;
-      I0[j] = i0;
-      K[j] = kb;
-      S[j] = sb;
-      V00[j] = std::max(0.0, mkk / i0 - kb * kb);
-      V01[j] = mks / i0 - kb * sb;
-      V11[j] = std::max(0.0, mss / i0 - sb * sb);
-      MAG[j] = -2.5 * std::log10(i0) + (bands[j].hbeta ? 0.0 : MAG_AB_REF);
+      nd.I0[j] = i0;
+      nd.K[j] = kb;
+      nd.S[j] = sb;
+      nd.V00[j] = std::max(0.0, mkk / i0 - kb * kb);
+      nd.V01[j] = mks / i0 - kb * sb;
+      nd.V11[j] = std::max(0.0, mss / i0 - sb * sb);
+      nd.MAG[j] = -2.5 * std::log10(i0) + (hbeta[j] ? 0.0 : MAG_AB_REF);
     }
-    const fs::path out = fs::path(mdir) / (rel + ".fits");
-    fs::create_directories(out.parent_path());
-    std::vector<FitsCol> cols = {
-        {"I0", 'D', I0, {}, {}},   {"K", 'D', K, {}, {}},
-        {"S", 'D', S, {}, {}},     {"V00", 'D', V00, {}, {}},
-        {"V01", 'D', V01, {}, {}}, {"V11", 'D', V11, {}, {}},
-        {"MAG", 'D', MAG, {}, {}}, {"LEFF", 'D', LEFF, {}, {}}};
-    FitsWriter w(out.string());
-    w.primary_hdu();
-    w.binary_table("MAGS", cols);
-    w.close();
+    // column key = directory part; Teff from the trailing "/T<value>"
+    const size_t slash = rel.rfind('/');
+    const std::string dir = slash == std::string::npos
+                                ? std::string()
+                                : rel.substr(0, slash);
+    const std::string leaf = rel.substr(slash + 1);
+    nd.T = leaf.size() > 1 && leaf[0] == 'T' ? std::atof(leaf.c_str() + 1)
+                                             : NaN;
+    columns[dir].push_back(std::move(nd));
     if (++done % 200 == 0 || done == total) {
       std::printf("PREMAG %d %d\n", done, total);
       std::fflush(stdout);
     }
+  }
+
+  // Teff-node outlier repair per column, then write the node files
+  int n_repaired = 0;
+  for (auto& [dir, col] : columns) {
+    std::sort(col.begin(), col.end(),
+              [](const NodeData& a, const NodeData& b) { return a.T < b.T; });
+    bool tvalid = col.size() >= 5;
+    for (const NodeData& nd : col) tvalid &= std::isfinite(nd.T);
+    if (tvalid) {
+      auto rep = repair_column(col, hbeta, nb);
+      for (const auto& [T, score] : rep) {
+        std::printf("PREMAG REPAIR %s/T%.0f %.2f\n", dir.c_str(), T,
+                    score * 1000.0);
+        ++n_repaired;
+      }
+    }
+    for (const NodeData& nd : col) {
+      const fs::path out = fs::path(mdir) / (nodes[nd.idx] + ".fits");
+      fs::create_directories(out.parent_path());
+      std::vector<FitsCol> cols = {
+          {"I0", 'D', nd.I0, {}, {}},   {"K", 'D', nd.K, {}, {}},
+          {"S", 'D', nd.S, {}, {}},     {"V00", 'D', nd.V00, {}, {}},
+          {"V01", 'D', nd.V01, {}, {}}, {"V11", 'D', nd.V11, {}, {}},
+          {"MAG", 'D', nd.MAG, {}, {}}, {"LEFF", 'D', LEFF, {}, {}}};
+      FitsWriter w(out.string());
+      w.primary_hdu();
+      w.binary_table("MAGS", cols);
+      w.close();
+    }
+  }
+  if (n_repaired) {
+    std::printf("PREMAG REPAIRED %d\n", n_repaired);
+    std::fflush(stdout);
   }
 
   // manifest last: an interrupted run never validates

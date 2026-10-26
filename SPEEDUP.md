@@ -155,3 +155,66 @@ Measured (Phoenix MS star, single fit): 3.0 s (conf) -> 0.4 s (covar) ->
 Caveats: without the conf loop's restart-on-improvement a few degenerate
 stars settle in different (occasionally worse, occasionally better) minima;
 covar intervals on degenerate stars are wider/more honest than capped-conf.
+
+## Round 4 (2026-07-12): pipeline overheads + multi-component mag path
+
+Profiled a 400-star pixel-1040 bench + every Python stage. At round-3 fit
+speeds the pipeline was capped by single-threaded Python (~2 ms/star) and,
+in the refit stage, by two-component rf_binary fits that fell back to the
+full-flux path (~5 s CPU each, up to 3000 evals at ~4 ms/eval).
+
+- **OPENBLAS_NUM_THREADS=1 / OMP_NUM_THREADS=1** for every sedfit process
+  (bulk_fit `_sedfit_env`): GSL links conda OpenBLAS, which spawns one
+  spin-waiting thread per core per process (40 jobs x 40 threads). 26 -> 18
+  ms CPU/star, zero result change.
+- **nMC 20000 -> 0** in the bulk campaign (analytic R/M/L errors, round 3):
+  18 -> 3 ms CPU/star. The stellar MC was ~82% of per-star CPU
+  (mode_and_HDI sorts, savitzky_golay, pow).
+- **parse_result memoized** per candidate outdir (was parsed 3-4x/star);
+  write_config invalidates, collect/refit cleanup pops.
+- **Parallel prep**: load_batch fans a pixel out over a spawn
+  ProcessPoolExecutor (`prep_jobs` campaign key, default min(8, jobs);
+  serial fallback for by-id/max_stars). MS-first configs are pre-written in
+  the prep workers. Prep was 0.74 ms/star single-threaded (to_pylist of the
+  344-col parquet + per-star file writes).
+- **Collect overlapped**: _collect_batch runs on a background _Collector
+  thread while the next unit fits (main thread sleeps in the poll loop).
+  Interrupted campaigns may refit the 1-2 units still in flight.
+- **Multi-component mag-grid path** (fitfun.cpp): band integration is
+  linear in flux, so I_tot = sum_c sur_c * I_c with one stencil per
+  component; per-grid band mapping in prepare(). Single-component outputs
+  byte-identical (693/693 bench files); 20 rf_binary refits 96.2 s -> 0.50 s
+  CPU (~190x), params match the flux path except degenerate binaries that
+  land in equal-or-better chi2 minima. Heterogeneous-grid binaries get the
+  usual mag-path quadrature differences; parity path untouched.
+
+## Round 5 (2026-07-21): the inter-phase stall (spinning work disk)
+
+At round-4 fit speeds a 19k-star pixel finishes each fit phase in ~6 s, but
+the campaign then sat for minutes at "100%, fits/s 0.00" before the next
+phase appeared. mtime forensics on work/hpx_0001103 (the unit the user
+Ctrl-C'd): MS results all written 23:26:47-23:26:53, but the serial
+write_config loop for the sdB candidate managed only 8930 of ~19.5k configs
+in 3 minutes (23:26:5x-23:29:55, 10-60 writes/s and falling) -- while the
+_Collector thread was simultaneously rmtree-ing pixel 1102's ~5.3k stardirs
+and the prefetch thread was prepping pixel 1104. Three Python threads doing
+small-file I/O on the same btrfs on a ROTATIONAL disk (sdd) -> seek-bound
+convoy; each write_text costs ~10-100 ms instead of 0.2 ms. The fits were
+never the problem; the disk was.
+
+- **work_root moved to /dev/shm** (bulk_campaign.json): the work tree is
+  scratch by design (bounded to ~1 pixel in flight by clean=True), tmpfs
+  makes every per-star write/stat/unlink RAM-speed and immune to the
+  convoy. ~1 GB per 20k-star pixel, 126 GB available.
+- **All candidate configs pre-written in prep** (_prep_rows writes every
+  candidate, not just MS-first; cfgs = {stardir: {cand: path}} threaded
+  through load_batch/_fit_batch): the fit phase no longer does 20k serial
+  write_text calls between run_multi calls; it just looks paths up.
+  write_config stays as the fallback for stars prepped by older paths.
+- **Collector cleanup is one rmtree of the pixel dir** instead of one per
+  stardir (same total I/O, far fewer Python round-trips), and it runs
+  BEFORE write_table so an interrupt can't leave a "done" unit with a
+  half-deleted work tree.
+
+Smoke test (200 stars of pixel 1103 on /dev/shm): 469 fits in 8 s wall
+including prep+collect, table written, resume logic intact.

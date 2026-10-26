@@ -1,6 +1,11 @@
 // Model-grid loading and interpolation, mirroring initialize_grid_fit_photometry
 // and interpol_syn (linear interpolation between the two enclosing nodes per
-// dimension, recursing over Z / HE / X / G / T with exact-node short-circuit).
+// dimension over Z / HE / X / G with exact-node short-circuit), except along
+// Teff: there a monotone cubic Hermite (PCHIP, Fritsch-Carlson slopes) over
+// the up-to-4 enclosing nodes is used. Linear interpolation makes chi^2 kink
+// at every grid node and the minimizer collects on the nodes (Teff stripes in
+// bulk results); PCHIP is C1 across nodes and, being monotonicity-preserving,
+// never overshoots the node values (band intensities stay positive).
 #pragma once
 
 #include <cstdint>
@@ -59,11 +64,23 @@ class ModelGrid {
     const MagNodeData* node;
     double w;
   };
-  // Corner nodes + multilinear weights, replicating interpolate()'s
-  // enclosing-gridpoint / exact-node semantics (so the mag path visits the
-  // same nodes the flux path would).
-  void mag_corners(double T, double G, double X, double Z, double HE,
-                   std::vector<MagCorner>& out) const;
+  // Node stencil for the mag path, replicating interpolate()'s semantics:
+  // `ncol` corners per Teff level carry the multilinear weights of the
+  // Z/HE/X/G dimensions; the per-level band intensities are then combined
+  // across the `nT` Teff levels -- pchip4() when `cubic`, otherwise the
+  // linear weights `wl` (exact node / edge / extrapolation fallback).
+  struct MagStencil {
+    int nT = 1;      // Teff levels
+    bool cubic = false;
+    int cell = 0;    // pchip cell: T lies in [t[cell], t[cell+1]]
+    double T = 0.0;  // evaluation Teff
+    double t[4];     // level Teff values
+    double wl[2] = {1.0, 0.0};  // linear weights when !cubic
+    int ncol = 0;    // corners per level
+    std::vector<MagCorner> corners;  // [level*ncol + column]
+  };
+  void mag_stencil(double T, double G, double X, double Z, double HE,
+                   MagStencil& out) const;
 
   // Drop the interpolated-spectrum caches (NOT the node-file cache). Called
   // between stars in --multi mode: the interpolation cache uses rounded keys
@@ -80,14 +97,9 @@ class ModelGrid {
  private:
   const dvec& node_flux(const std::string& relpath) const;
   const dvec& node_flux_sub(const std::string& relpath) const;
-  dvec interpol_recursive(const std::string& str, const char* const* fmts,
-                          const double* values, const dvec* const* gridpoints,
-                          int depth) const;
-  dvec interpol_recursive_sub(const std::string& str, const char* const* fmts,
-                              const double* values,
-                              const dvec* const* gridpoints, int depth) const;
-  dvec interpol_fast_sub(const char* const* fmts, const double* values,
-                         const dvec* const* gridpoints) const;
+  // shared implementation of interpolate()/interpolate_sub(): multilinear
+  // columns over Z/HE/X/G, pchip4 across the Teff levels
+  dvec interpol_flux(const double* values, bool sub) const;
 
   std::string location_;
   GridCoverage cov_;
@@ -128,5 +140,12 @@ std::vector<std::string> search_grid_dirs(
 
 // Enclosing gridpoints for x in ascending array (interpol_syn_get_min_max).
 void enclosing_gridpoints(double x, const dvec& arr, dvec& out);
+
+// Monotone cubic Hermite (PCHIP, Fritsch-Carlson slopes) through the n (3 or
+// 4) nodes (xs, ys), evaluated at x inside [xs[cell], xs[cell+1]]. C1 across
+// grid nodes and bounded by the cell's node values (no overshoot). Non-finite
+// outer-node values degrade the affected slope to the cell secant instead of
+// poisoning the cell.
+double pchip4(const double* xs, const double* ys, int n, int cell, double x);
 
 }  // namespace sed

@@ -116,6 +116,14 @@ int FitFunction::index_of(const std::string& name) const {
   return -1;
 }
 
+std::vector<int> FitFunction::indices_matching(
+    const std::string& pattern) const {
+  std::vector<int> out;
+  for (size_t i = 0; i < params_.size(); ++i)
+    if (name_match(pattern, params_[i].name)) out.push_back(int(i));
+  return out;
+}
+
 // The three overloads replicate ISIS do_set_par exactly: min/max/freeze (and
 // step/relstep) are applied first via Fit_set_param_control; the value is
 // assigned only when it lies inside the (possibly just-updated) [min,max]
@@ -242,31 +250,59 @@ void FitFunction::check_bb(const std::vector<double>& par) const {
 void FitFunction::prepare(const std::vector<int>& mag_ind) {
   const size_t len = grids_.size();
 
-  // ---- precomputed mag-grid path (single component): map the needed db
-  // rows onto the grid's band table; fall back to the flux path when a row
-  // the flux path could compute has no mag coverage.
+  // ---- precomputed mag-grid path: map the needed db rows onto every
+  // component grid's band table; fall back to the flux path when a row the
+  // flux path could compute has no mag coverage in some component. Band
+  // integration is linear in flux, so multi-component models sum the
+  // per-component band integrals (the flux path integrates the summed
+  // spectrum on the lambda intersection instead: identical grids match
+  // exactly, heterogeneous grids differ by the usual mag-path quadrature).
   mag_active_ = false;
-  if (len == 1 && use_mag_ && grids_[0]->mag_available(filters_hash_)) {
-    const auto& bands = grids_[0]->mag_bands();
-    const dvec& gl = grids_[0]->lambda();
+  bool mag_ok = use_mag_;
+  for (const auto& g : grids_)
+    mag_ok = mag_ok && g->mag_available(filters_hash_);
+  if (mag_ok) {
+    // flux-path wavelength coverage (intersection over the components), for
+    // the "would the flux path produce this band?" fallback test
+    double lmin = grids_[0]->lambda().front();
+    double lmax = grids_[0]->lambda().back();
+    for (size_t i = 1; i < len; ++i) {
+      lmin = std::max(lmin, grids_[i]->lambda().front());
+      lmax = std::min(lmax, grids_[i]->lambda().back());
+    }
     bool ok = true;
     mag_rows_.clear();
     for (int r : mag_ind) {
       const BandEntry& be = db_.entries()[r];
-      int b = -1;
-      for (size_t k = 0; k < bands.size(); ++k)
-        if (bands[k].system == be.system && bands[k].passband == be.passband) {
-          b = int(k);
+      MagRow mr;
+      mr.row = r;
+      mr.hbeta = false;
+      mr.band.assign(len, -1);
+      bool found_all = true;
+      for (size_t i = 0; i < len; ++i) {
+        const auto& bands = grids_[i]->mag_bands();
+        int b = -1;
+        for (size_t k = 0; k < bands.size(); ++k)
+          if (bands[k].system == be.system &&
+              bands[k].passband == be.passband) {
+            b = int(k);
+            break;
+          }
+        mr.band[i] = b;
+        if (b < 0) {
+          found_all = false;
           break;
         }
-      if (b >= 0) {
-        mag_rows_.push_back({r, b, bands[b].hbeta});
+        if (i == 0) mr.hbeta = bands[b].hbeta;
+      }
+      if (found_all) {
+        mag_rows_.push_back(std::move(mr));
         continue;
       }
       bool computable = false;  // would the flux path produce this band?
       try {
         const FilterCurve& fc = db_.filter(r);
-        computable = fc.l.front() >= gl.front() && fc.l.back() <= gl.back();
+        computable = fc.l.front() >= lmin && fc.l.back() <= lmax;
       } catch (const std::exception&) {
       }
       if (computable) {
@@ -282,7 +318,7 @@ void FitFunction::prepare(const std::vector<int>& mag_ind) {
     }
     if (ok) {
       mag_active_ = true;
-      l_uni_ = gl;  // keep model_flux()/write_model usable
+      l_uni_ = grids_[0]->lambda();  // keep model_flux()/write_model usable
       synth_.reset();
       sub_active_ = false;
       memo_.clear();
@@ -363,12 +399,21 @@ void FitFunction::evaluate(const std::vector<double>& par, dvec& mags) const {
   const double logtheta = par[0], E = par[1], R = par[2];
   ++n_eval_;
   if (mag_active_) {
-    // mag-grid path: reconstruct each band integral from the corner nodes'
-    // precomputed I0 + extinction moments (see maggrid.hpp) and blend with
-    // the multilinear node weights -- no per-wavelength work at all.
-    const int base = 3;
-    grids_[0]->mag_corners(par[base + 3], par[base + 4], par[base + 5],
-                           par[base + 6], par[base + 7], mag_corners_);
+    // mag-grid path: reconstruct each band integral from the stencil nodes'
+    // precomputed I0 + extinction moments (see maggrid.hpp), blend the
+    // Z/HE/X/G columns with their multilinear weights per Teff level, then
+    // combine the levels along Teff (pchip4, matching the flux path) -- no
+    // per-wavelength work at all. Multi-component models sum the
+    // sur_ratio-weighted per-component band integrals (band integration is
+    // linear in flux; c1_sur_ratio is frozen at exactly 1, so the
+    // single-component result is unchanged).
+    const size_t len = grids_.size();
+    mag_stencils_.resize(len);
+    for (size_t c = 0; c < len; ++c) {
+      const int cb = 3 + int(c) * 9;
+      grids_[c]->mag_stencil(par[cb + 3], par[cb + 4], par[cb + 5],
+                             par[cb + 6], par[cb + 7], mag_stencils_[c]);
+    }
     check_bb(par);
     mags.assign(db_.entries().size(),
                 std::numeric_limits<double>::quiet_NaN());
@@ -376,15 +421,30 @@ void FitFunction::evaluate(const std::vector<double>& par, dvec& mags) const {
     const double bE = 0.4 * M_LN10 * E;  // beta*E
     const double h2 = 0.5 * bE * bE;
     for (const MagRow& mr : mag_rows_) {
-      const int b = mr.band;
-      double I = 0.0;
-      for (const auto& c : mag_corners_) {
-        const MagNodeData& nd = *c.node;
-        const double x = nd.K[b] + nd.S[b] * r3 + R;
-        const double V = nd.V00[b] + (2.0 * nd.V01[b] + nd.V11[b] * r3) * r3;
-        I += c.w * nd.I0[b] * std::exp(-bE * x + h2 * V);
+      double Itot = 0.0;
+      for (size_t c = 0; c < len; ++c) {
+        const int b = mr.band[c];
+        const ModelGrid::MagStencil& st = mag_stencils_[c];
+        double lev[4];
+        for (int k = 0; k < st.nT; ++k) {
+          const ModelGrid::MagCorner* row = st.corners.data() + k * st.ncol;
+          double I = 0.0;
+          for (int j = 0; j < st.ncol; ++j) {
+            const MagNodeData& nd = *row[j].node;
+            const double x = nd.K[b] + nd.S[b] * r3 + R;
+            const double V =
+                nd.V00[b] + (2.0 * nd.V01[b] + nd.V11[b] * r3) * r3;
+            I += row[j].w * nd.I0[b] * std::exp(-bE * x + h2 * V);
+          }
+          lev[k] = I;
+        }
+        const double I = st.nT == 1 ? lev[0]
+                         : st.cubic
+                             ? pchip4(st.t, lev, st.nT, st.cell, st.T)
+                             : lev[0] * st.wl[0] + lev[1] * st.wl[1];
+        Itot += par[3 + int(c) * 9 + 8] * I;  // c{i}_sur_ratio
       }
-      double m = -2.5 * std::log10(I);
+      double m = -2.5 * std::log10(Itot);
       if (!mr.hbeta) m += MAG_AB_REF;
       mags[mr.row] = m;
     }

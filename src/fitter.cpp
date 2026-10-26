@@ -23,6 +23,8 @@ struct MpfitCtx {
   const dvec* data;
   const dvec* err;
   const std::vector<int>* ind_n;
+  const std::vector<ResolvedPrior>* priors;
+  const std::vector<ResolvedZams>* zams;
   dvec mags;  // scratch
 };
 
@@ -31,9 +33,29 @@ int mpfit_objective(int m, int n, double* p, double* fvec, double** /*dvec*/,
   MpfitCtx* ctx = static_cast<MpfitCtx*>(vctx);
   for (int j = 0; j < n; ++j) (*ctx->fullpar)[(*ctx->free_idx)[j]] = p[j];
   ctx->fun->evaluate(*ctx->fullpar, ctx->mags);
-  for (int k = 0; k < m; ++k) {
+  const int ndata = int(ctx->data->size());
+  for (int k = 0; k < ndata; ++k) {
     double model = ctx->mags[(*ctx->ind_n)[k]];
     fvec[k] = ((*ctx->data)[k] - model) / (*ctx->err)[k];
+  }
+  // Gaussian priors occupy the residuals past the photometry: mpfit's
+  // bestnorm is sum(fvec^2), so they enter the minimized statistic exactly
+  // like a data point and their curvature reaches the covariance matrix.
+  const int npri = int(ctx->priors->size());
+  for (int k = 0; k < npri; ++k) {
+    const ResolvedPrior& pr = (*ctx->priors)[k];
+    fvec[ndata + k] = ((*ctx->fullpar)[pr.index] - pr.mu) * pr.inv_sigma;
+  }
+  // The ZAMS tethers follow: same mechanism, except the target is recomputed
+  // from the CURRENT Teff on every evaluation instead of being a constant.
+  // mpfit differentiates numerically, so the Teff dependence of the target
+  // enters the Jacobian by itself -- moving Teff moves the logg the tether
+  // pulls towards, which is the whole point.
+  for (int k = ndata + npri; k < m; ++k) {
+    const ResolvedZams& z = (*ctx->zams)[k - ndata - npri];
+    fvec[k] = ((*ctx->fullpar)[z.i_logg] -
+               zams_logg((*ctx->fullpar)[z.i_teff])) *
+              z.inv_sigma;
   }
   return 0;
 }
@@ -169,13 +191,15 @@ double Fitter::fit_once() {
     ps.side = 0;
   }
 
-  MpfitCtx ctx{this, &fun_, &free_idx, &fullpar, &data_, &err_, &ind_n_, {}};
+  MpfitCtx ctx{this,   &fun_, &free_idx, &fullpar, &data_,
+               &err_,  &ind_n_, &rp_,     &rz_,
+               {}};
   mp_config cfg = isis_mpfit_config();
   mp_result result{};
   xerror_.assign(nfree, 0.0);
   result.xerror = xerror_.data();
-  mpfit(mpfit_objective, int(data_.size()), nfree, p.data(), mppar.data(),
-        &cfg, &ctx, &result);
+  mpfit(mpfit_objective, int(data_.size() + rp_.size() + rz_.size()), nfree,
+        p.data(), mppar.data(), &cfg, &ctx, &result);
   for (int j = 0; j < nfree; ++j) params[free_idx[j]].value = p[j];
   return result.bestnorm;
 }
@@ -188,6 +212,41 @@ double Fitter::statistic_at_current() {
   double s = 0.0;
   for (size_t k = 0; k < model.size(); ++k) {
     double r = (data_[k] - model[k]) / err_[k];
+    s += r * r;
+  }
+  return s + prior_chi2();
+}
+
+// Kept identical to zams_logg() in scripts/bulk_fit.py -- that one supplies
+// the initial value, this one the target the fit is tethered to, and a
+// disagreement between them would show up as a spurious penalty at the start.
+double zams_logg(double teff) {
+  static const double T[] = {3000.0,  4000.0,  5800.0, 7300.0,
+                             9800.0, 20000.0, 40000.0};
+  static const double G[] = {4.85, 4.65, 4.44, 4.30, 4.15, 4.05, 3.95};
+  const int n = 7;
+  const double lt = std::log10(std::max(teff, 1.0));
+  if (lt <= std::log10(T[0])) return G[0];
+  for (int i = 0; i + 1 < n; ++i) {
+    if (teff <= T[i + 1]) {
+      const double f =
+          (lt - std::log10(T[i])) / (std::log10(T[i + 1]) - std::log10(T[i]));
+      return G[i] + f * (G[i + 1] - G[i]);
+    }
+  }
+  return G[n - 1];
+}
+
+double Fitter::prior_chi2() const {
+  double s = 0.0;
+  const auto& params = fun_.params();
+  for (const ResolvedPrior& pr : rp_) {
+    double r = (params[pr.index].value - pr.mu) * pr.inv_sigma;
+    s += r * r;
+  }
+  for (const ResolvedZams& z : rz_) {
+    double r = (params[z.i_logg].value - zams_logg(params[z.i_teff].value)) *
+               z.inv_sigma;
     s += r * r;
   }
   return s;
@@ -218,6 +277,82 @@ FitResults Fitter::run(const ParSet& par, const ParSet& par_full,
                    par_full.min[i], par_full.max[i]);
     } catch (const std::exception& e) {
       warn(e.what());
+    }
+  }
+
+  // ------- resolve the Gaussian priors against the parameter table
+  rp_.clear();
+  for (const PriorSpec& ps : priors_) {
+    int idx = fun_.index_of(ps.name);
+    if (idx < 0) {
+      warn("prior on unknown parameter '" + ps.name + "' ignored");
+      continue;
+    }
+    if (!(ps.sigma > 0.0) || !std::isfinite(ps.sigma) ||
+        !std::isfinite(ps.value)) {
+      warn("prior on '" + ps.name + "' needs a finite sigma > 0, ignored");
+      continue;
+    }
+    if (params[idx].freeze == 1)
+      warn("prior on frozen parameter '" + ps.name + "' has no effect");
+    rp_.push_back(ResolvedPrior{idx, ps.value, 1.0 / ps.sigma});
+  }
+  auto has_prior = [&](const std::string& nm) {
+    for (const ResolvedPrior& pr : rp_)
+      if (params[pr.index].name == nm) return true;
+    return false;
+  };
+  // A parameter that only a prior speaks for starts at the prior mean: the
+  // colour-based initial guesses below would otherwise ignore the very
+  // information the prior carries.
+  for (const ResolvedPrior& pr : rp_) {
+    const std::string& nm = params[pr.index].name;
+    bool given = false;
+    for (const auto& n : par.name) given = given || n == nm;
+    for (const auto& n : par_full.name) given = given || n == nm;
+    if (given) continue;
+    try {
+      fun_.set_par(nm, pr.mu);
+    } catch (const std::exception& e) {
+      warn(e.what());
+    }
+  }
+
+  // ------- resolve the dynamic ZAMS logg constraints
+  rz_.clear();
+  for (const ZamsLoggSpec& zs : zams_) {
+    if (!(zs.sigma > 0.0) || !std::isfinite(zs.sigma)) {
+      warn("zams_logg on '" + zs.name + "' needs a finite sigma > 0, ignored");
+      continue;
+    }
+    std::vector<int> idx = fun_.indices_matching(zs.name);
+    if (idx.empty()) {
+      warn("zams_logg on unknown parameter '" + zs.name + "' ignored");
+      continue;
+    }
+    for (int i : idx) {
+      const std::string& nm = params[i].name;
+      // the tether is defined against the SAME component's temperature
+      const std::string suffix = "_logg";
+      if (nm.size() <= suffix.size() ||
+          nm.compare(nm.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        warn("zams_logg matched '" + nm + "', which is not a *_logg parameter");
+        continue;
+      }
+      const std::string tname = nm.substr(0, nm.size() - suffix.size()) +
+                                "_teff";
+      int it = fun_.index_of(tname);
+      if (it < 0) {
+        warn("zams_logg on '" + nm + "' needs '" + tname + "', ignored");
+        continue;
+      }
+      // A frozen logg cannot move, so the tether could only ever add a
+      // constant to the statistic -- silently shifting chi^2 for no gain.
+      if (params[i].freeze == 1) {
+        warn("zams_logg on frozen parameter '" + nm + "' has no effect");
+        continue;
+      }
+      rz_.push_back(ResolvedZams{i, it, 1.0 / zs.sigma});
     }
   }
 
@@ -259,7 +394,7 @@ FitResults Fitter::run(const ParSet& par, const ParSet& par_full,
 
     int iE = fun_.index_of("E_44m55");
     if (!(params[iE].freeze == 1 || in_par("E_44m55", par_full) ||
-          in_par("E_44m55", par))) {
+          in_par("E_44m55", par) || has_prior("E_44m55"))) {
       dvec est;
       double mv;
       int nBmV = db.find("Johnson", "BmV");
@@ -288,7 +423,7 @@ FitResults Fitter::run(const ParSet& par, const ParSet& par_full,
       }
     }
     if (!(params[0].freeze == 1 || in_par("logtheta", par_full) ||
-          in_par("logtheta", par))) {
+          in_par("logtheta", par) || has_prior("logtheta"))) {
       dvec est;
       for (size_t k = 0; k < ind_m_.size(); ++k) {
         if (db.entries()[ind_n_[k]].type == "magnitude") {
@@ -567,13 +702,20 @@ FitResults Fitter::run(const ParSet& par, const ParSet& par_full,
 
   // ------- final statistics
   {
-    double s = statistic_at_current();
+    // Photometric only: the prior penalty is part of what was minimized, but
+    // chisqr_red is the goodness of fit TO THE DATA -- it is what
+    // norm_chi_red normalizes and what candidate solutions are ranked by, and
+    // mixing a prior term into it would make a well-fitted star look bad
+    // merely for sitting off its dust-map value. The penalty is reported
+    // separately as prior_chi2.
+    double s = statistic_at_current() - prior_chi2();
     if (len > nfree) chisqr_red = s / double(len - nfree);
   }
 
   // ------- assemble results
   FitResults r;
   r.chisqr_red = chisqr_red;
+  r.prior_chi2 = prior_chi2();
   r.norm_chi_red = norm_chi_red_;
   const double NaN = std::numeric_limits<double>::quiet_NaN();
   for (size_t i = 0; i < params.size(); ++i) {
