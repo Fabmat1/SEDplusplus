@@ -21,8 +21,9 @@ struct SimbadResult {
 
 // Normalize a user-supplied object name the way templates/photometry.sl does
 // for its `star` before resolution: trim, a bare integer becomes a
-// "Gaia DR3 <id>" designation (photometry.sl:13), and underscores become
-// spaces (photometry.sl:15).
+// "Gaia DR4 <id>" designation (photometry.sl:13 used DR3), and underscores
+// become spaces (photometry.sl:15). SIMBAD may not know DR4 designations;
+// callers resolve those with gaia_dr4_position_j2000 (astrometry.hpp) first.
 std::string normalize_star_name(std::string name);
 
 // Resolve an object identifier to coordinates via the SIMBAD sim-tap ADQL

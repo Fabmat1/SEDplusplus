@@ -1,5 +1,5 @@
 // sedfit: C++ port of the stellar_isisscripts photometry.sl SED-fitting
-// pipeline. Photometry, reddening, and Gaia DR3 astrometry are queried live
+// pipeline. Photometry, reddening, and Gaia DR4 astrometry are queried live
 // when no cached files from the original pipeline are present.
 #include <chrono>
 #include <cmath>
@@ -60,20 +60,42 @@ bool parse_double(const char* s, double& out) {
   return true;
 }
 
-// Resolve an object name to coordinates via SIMBAD, or exit(1) with the same
+// Resolve a normalized object name to J2000 coordinates. A "Gaia DR4 <id>"
+// designation is looked up in the Gaia archive first (SIMBAD may not know DR4
+// ids yet); everything else, and a DR4 id the archive could not answer, goes
+// to SIMBAD. Returns false when nothing resolved the name.
+bool resolve_name(const std::string& star, double& ra, double& dec,
+                  std::string& label) {
+  if (auto id = parse_gaia_dr4_designation(star)) {
+    if (auto p = gaia_dr4_position_j2000(*id)) {
+      ra = p->ra;
+      dec = p->dec;
+      label = p->designation + ", Gaia archive, propagated to J2000";
+      return true;
+    }
+    std::fprintf(stderr, "  '%s' not resolved in the Gaia archive, trying "
+                 "SIMBAD\n", star.c_str());
+  }
+  auto s = resolve_simbad(star);
+  if (!s) return false;
+  ra = s->ra;
+  dec = s->dec;
+  label = s->main_id;
+  return true;
+}
+
+// Resolve an object name to coordinates, or exit(1) with the same
 // DataError-style message the template throws on an unresolvable object.
 void resolve_or_die(const std::string& name, double& ra, double& dec) {
   std::string star = normalize_star_name(name);
-  auto s = resolve_simbad(star);
-  if (!s) {
+  std::string label;
+  if (!resolve_name(star, ra, dec, label)) {
     std::fprintf(stderr,
                  "Data error: Object '%s' could not be resolved and no "
                  "coordinates were provided either.\n",
                  star.c_str());
     std::exit(1);
   }
-  ra = s->ra;
-  dec = s->dec;
 }
 
 // Build photometry.dat from (ra, dec): remote query (IUE+MAST spectra boxes
@@ -138,17 +160,23 @@ int main(int argc, char** argv) {
   // Prints the header-line-3 fields (%.3g, same as photometry_results.txt).
   if (argc >= 3 && std::string(argv[1]) == "--astrometry") {
     double ra, dec;
+    std::optional<AstrometryResult> q;
     if (argc == 4 && parse_double(argv[2], ra) && parse_double(argv[3], dec)) {
-      // numeric coordinates (unchanged path)
+      q = query_astrometry(ra, dec);
     } else if (argc == 3) {
-      resolve_or_die(argv[2], ra, dec);
+      // A Gaia DR4 designation (or bare source_id) is queried by id.
+      if (auto id = parse_gaia_dr4_designation(normalize_star_name(argv[2])))
+        q = query_astrometry_source_id(*id);
+      else {
+        resolve_or_die(argv[2], ra, dec);
+        q = query_astrometry(ra, dec);
+      }
     } else {
       std::fprintf(stderr,
                    "usage: sedfit --astrometry <ra> <dec>\n"
                    "       sedfit --astrometry <name>\n");
       return 1;
     }
-    auto q = query_astrometry(ra, dec);
     if (!q) {
       std::fprintf(stderr, "no astrometry found\n");
       return 1;
@@ -220,7 +248,7 @@ void run_star(Config cfg, GridPool& pool) {
   std::filesystem::create_directories(cfg.outdir);
 
   // ---------------- astrometry (cached results header, fix_distance, or live
-  // Gaia DR3 query -- same precedence as the template)
+  // Gaia DR4 query -- same precedence as the template)
   std::optional<Astrometry> astrometry;
   bool good_astrometry = false;
   auto hdr = ResultsHeader::read(base_in + "photometry_results.txt");
@@ -245,16 +273,17 @@ void run_star(Config cfg, GridPool& pool) {
   // still unknown after the cached-header / explicit-`coordinates` paths.
   if ((!cfg.ra || !cfg.dec) && !cfg.star.empty()) {
     std::string star = normalize_star_name(cfg.star);
-    std::fprintf(stderr, "- resolving '%s' via SIMBAD ...\n", star.c_str());
-    auto s = resolve_simbad(star);
-    if (!s)
+    std::fprintf(stderr, "- resolving '%s' ...\n", star.c_str());
+    double ra = 0, dec = 0;
+    std::string label;
+    if (!resolve_name(star, ra, dec, label))
       throw std::runtime_error(
           "Data error: Object '" + star +
           "' could not be resolved and no coordinates were provided either.");
-    cfg.ra = s->ra;
-    cfg.dec = s->dec;
-    std::fprintf(stderr, "  -> RA=%.6f DEC=%.6f (%s)\n", s->ra, s->dec,
-                 s->main_id.c_str());
+    cfg.ra = ra;
+    cfg.dec = dec;
+    std::fprintf(stderr, "  -> RA=%.6f DEC=%.6f (%s)\n", ra, dec,
+                 label.c_str());
   }
   if (!astrometry && cfg.fix_distance) {
     Astrometry a;
@@ -269,11 +298,21 @@ void run_star(Config cfg, GridPool& pool) {
     good_astrometry = true;
   }
   if (!astrometry && cfg.ra && cfg.dec) {
-    // Live Gaia DR3 TAP query (port of query_astrometry as called in
-    // photometry.sl:213-215). Corrections + NaN-masking happen inside.
-    std::fprintf(stderr, "- querying astrometry for RA=%.6f DEC=%.6f ...\n",
-                 *cfg.ra, *cfg.dec);
-    auto q = query_astrometry(*cfg.ra, *cfg.dec);
+    // Live Gaia DR4 TAP query (port of query_astrometry as called in
+    // photometry.sl:213-215). Corrections + NaN-masking happen inside. A
+    // "Gaia DR4 <id>" star is queried by source_id; the cone search around
+    // the coordinates is the fallback and the path for every other name.
+    std::optional<AstrometryResult> q;
+    if (auto id = parse_gaia_dr4_designation(normalize_star_name(cfg.star))) {
+      std::fprintf(stderr, "- querying astrometry for Gaia DR4 %lld ...\n",
+                   *id);
+      q = query_astrometry_source_id(*id);
+    }
+    if (!q) {
+      std::fprintf(stderr, "- querying astrometry for RA=%.6f DEC=%.6f ...\n",
+                   *cfg.ra, *cfg.dec);
+      q = query_astrometry(*cfg.ra, *cfg.dec);
+    }
     if (q) {
       Astrometry a;
       a.parallax = q->parallax;

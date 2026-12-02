@@ -10,9 +10,11 @@ Implemented in three validated phases:
 - **Phase 1 — fit engine** (`PLAN.md`): mpfit-based SED fitting, confidence
   limits, prescribed-parameter error propagation, Monte-Carlo R/M/L.
 - **Phase 2 — data acquisition** (`PHASE2.md`, `PHASE2_SPECTRA.md`): live
-  photometry queries (VizieR bulk + TAP services), IRSA reddening, Gaia DR3
-  astrometry (with Lindegren/El-Badry corrections), SIMBAD name resolution,
-  IUE/MAST spectrophotometric box magnitudes.
+  photometry queries (VizieR bulk + TAP services), IRSA reddening, Gaia DR4
+  astrometry (corrected by the per-source `tentative_parallax_bias`),
+  SIMBAD name resolution, IUE/MAST spectrophotometric box magnitudes. Gaia
+  G/BP/RP photometry stays on (E)DR3 (VizieR `I/350/gaiaedr3`), matching
+  the (E)DR3 passbands and zero points in `refdata`.
 - **Phase 3 — output products** (`PHASE3.md`): `photometry_fit*.txt`,
   `photometry_results.tex` (+ PDF via pdflatex), `SED_results.fits`, and the
   SED plot (`scripts/plot_sed.py`), all behind config toggles that default to
@@ -82,8 +84,9 @@ Given only a star name or coordinates, the pipeline is self-sufficient: if
 `workdir` has no cached `photometry.dat`, photometry (incl. IUE/MAST box
 magnitudes) and IRSA reddening are queried live and cached there; astrometry
 comes from the cached `photometry_results.txt` header, `fix_distance`, or a
-live Gaia DR3 query, in that order; a missing `coordinates` field is resolved
-via SIMBAD from `star`.
+live Gaia DR4 query, in that order; a missing `coordinates` field is resolved
+from `star`: a `Gaia DR4 <id>` designation (or a bare source_id) through the
+Gaia archive, any other name via SIMBAD.
 
 Standalone helper modes:
 
@@ -92,6 +95,7 @@ Standalone helper modes:
 ./build/sedfit --query "HZ 44" <out.dat>
 ./build/sedfit --astrometry <ra> <dec>        # Gaia astrometry only
 ./build/sedfit --astrometry "Feige 34"
+./build/sedfit --astrometry "Gaia DR4 648029239761019776"   # by source_id
 ```
 
 The JSON config mirrors the header block of `photometry.sl`. See
@@ -99,7 +103,7 @@ The JSON config mirrors the header block of `photometry.sl`. See
 
 | field | meaning |
 |---|---|
-| `star` | object identifier; resolved via SIMBAD when no coordinates are available |
+| `star` | object identifier; resolved when no coordinates are available (`Gaia DR4 <id>` via the Gaia archive, otherwise SIMBAD); a `Gaia DR4 <id>` star gets its astrometry by source_id |
 | `coordinates` | `{ra, dec}` in degrees |
 | `fix_distance`, `fix_distance_err` | assume a distance (kpc) instead of Gaia astrometry |
 | `par` | `{name, value, freeze}` — parameters to set (names may use `*` wildcards) |

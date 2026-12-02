@@ -554,6 +554,12 @@ void mast_boxes(double ra, double dec, const SpectraOptions& opt,
 // ---------------------------------------------------------------------------
 // Gaia DR3 XP-sampled (query_gaia_spectrum + box_from_gaia, lines 1-275)
 // ---------------------------------------------------------------------------
+// Stays on DR3 although the rest of the pipeline uses DR4: the Gaia archive
+// serves no DR4 XP_SAMPLED DataLink product ("No services found ... Gaia
+// DR4"; checked 2026-12-02); DR4 mean XP spectra exist only as basis-function
+// coefficients (MEAN_SPECTRUM_XP), which need the DR4 basis functions to be
+// sampled. The DR3 source is found by a cone search on the coordinates, so no
+// DR4 -> DR3 id mapping is involved.
 // Faithful to *current ISIS behaviour*, which in practice always yields zero
 // rows (PHASE2_SPECTRA.md §0): the mirror probe prefers gaia.aip.de and then
 // bails, and even the esac branch uses the broken `<tap>data?...` datalink URL

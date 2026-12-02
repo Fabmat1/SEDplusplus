@@ -4,7 +4,8 @@
 //
 // Three sources, appended to the photometry table after the catalogue loop:
 //  - Gaia DR3 XP-sampled spectra (always attempted, like ISIS; effectively
-//    yields nothing today -- see the notes in PHASE2_SPECTRA.md §0),
+//    yields nothing today -- see the notes in PHASE2_SPECTRA.md §0; DR3 on
+//    purpose, DR4 publishes no sampled XP spectra, see spectra.cpp),
 //  - IUE spectra via VizieR VI/110/inescat + INES downloads (IUE qualifier),
 //  - MAST FUSE/FOS spectra via the STScI SSAP service + STILTS (MAST
 //    qualifier).

@@ -217,6 +217,11 @@ void process_filter(const std::string& cat, const CatalogRow& reg,
       flag = -1;
     if (is_nan(mag_error) || is_nan(magnitude)) flag = -1;
   } else if (cat == "I/350/gaiaedr3") {  // Gaia EDR3
+    // G/BP/RP stay on (E)DR3 while astrometry uses DR4: the filter curves and
+    // zero points in refdata, the corrections below (Riello et al. 2021) and
+    // the zero-point offsets are (E)DR3 calibrations, VizieR has no DR4
+    // table yet, and DR4 G/BP/RP zero points were not published with the DR4
+    // passbands (2026-12-02). Fitting DR4 magnitudes needs all of these.
     double G = row.d("Gmag");
     double bp_rp = row.d("E(BP/RP)Corr");
     if (is_nan(bp_rp) ||

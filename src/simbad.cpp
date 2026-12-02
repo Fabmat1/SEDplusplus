@@ -41,14 +41,15 @@ std::string normalize_star_name(std::string name) {
   size_t b = name.find_last_not_of(" \t\r\n");
   name = name.substr(a, b - a + 1);
 
-  // Bare integer (e.g. a Gaia source_id) -> "Gaia DR3 <id>" (photometry.sl:13).
+  // Bare integer (a Gaia source_id) -> "Gaia DR4 <id>". The S-Lang
+  // (photometry.sl:13) prefixed "Gaia DR3 "; source ids are DR4 now.
   bool all_digits = !name.empty();
   for (char c : name)
     if (!std::isdigit((unsigned char)c)) {
       all_digits = false;
       break;
     }
-  if (all_digits) return "Gaia DR3 " + name;
+  if (all_digits) return "Gaia DR4 " + name;
 
   // Underscores -> spaces (photometry.sl:15).
   for (char& c : name)

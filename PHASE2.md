@@ -259,6 +259,18 @@ against `cat == "…"` in `src/query.cpp` and against the active registry
 
 ## Phase 3: `query_astrometry` port (live Gaia DR3 astrometry)
 
+> **Now Gaia DR4 (2026-12-02).** This section documents the original DR3 port.
+> `src/astrometry.cpp` now queries `gaiadr4.gaia_source` (ESA Gaia archive TAP
+> with `FORMAT=votable_plain`, then ARI Heidelberg with `FORMAT=votable/td`;
+> rounds in which a service answered HTTP 429 are retried after 15 s) and
+> uses `parallax - tentative_parallax_bias` with the published
+> `parallax_error`. The Lindegren et al. 2021 zero point
+> (`gaiadr3.gaia_source_corrections`) and the El-Badry et al. 2021 error
+> inflation are DR3 calibrations and are no longer applied. The NaN-masking
+> and quality warnings are unchanged; `unreliable_astrometry` adds a warning.
+> A `star` of the form `Gaia DR4 <id>` (or a bare integer) is queried by
+> source_id, with the cone search as fallback.
+
 Closes the last from-scratch gap: with only ra/dec, ISIS gets parallax etc.
 LIVE from `query_astrometry`; the C++ previously required a cached
 `photometry_results.txt` header. Ported into `src/astrometry.{hpp,cpp}`,
@@ -412,6 +424,13 @@ coordreference, nbreferences, parallax, radialvelocity`, or `NULL` on no match.
   of `resolve_simbad`; not ported here.)
 
 ### Implementation (done)
+
+> **Now Gaia DR4 (2026-12-02).** A bare integer becomes `Gaia DR4 <id>`.
+> SIMBAD does not know DR4 designations yet, so `main.cpp` resolves
+> `Gaia DR4 <id>` names from `gaiadr4.gaia_source` by source_id (position
+> propagated by the proper motion from J2017.5 to J2000.0) and only falls back
+> to SIMBAD when the Gaia archive gives no answer. Other names go to SIMBAD
+> as before.
 
 `src/simbad.{hpp,cpp}` — `normalize_star_name()` (trim, bare-integer ->
 "Gaia DR3 <id>", underscore -> space) and `resolve_simbad()` returning
